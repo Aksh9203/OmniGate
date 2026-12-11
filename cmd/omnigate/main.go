@@ -16,7 +16,9 @@ import (
 
 	"github.com/Aksh9203/omnigate/internal/cache"
 	"github.com/Aksh9203/omnigate/internal/config"
+	"github.com/Aksh9203/omnigate/internal/finops"
 	"github.com/Aksh9203/omnigate/internal/gateway"
+	"github.com/Aksh9203/omnigate/internal/metrics"
 	"github.com/Aksh9203/omnigate/internal/provider"
 	"github.com/Aksh9203/omnigate/internal/ratelimit"
 	"github.com/Aksh9203/omnigate/internal/router"
@@ -61,6 +63,10 @@ func main() {
 
 	var opts []gateway.Option
 
+	// Prometheus metrics collector mounted on GET /metrics.
+	promMetrics := metrics.New()
+	opts = append(opts, gateway.WithMetrics(promMetrics))
+
 	// Shared Redis client for atomic Lua rate limiting and L1 exact caching.
 	var rdb *redis.Client
 	needRedis := cfg.RateLimit.Enabled || (cfg.Cache.Enabled && cfg.Cache.IsL1Enabled())
@@ -92,6 +98,34 @@ func main() {
 		}
 	}
 
+	// Shared PostgreSQL pool for L2 pgvector semantic cache and FinOps usage_ledger.
+	var pgPool *pgxpool.Pool
+	if cfg.Postgres.DSN != "" {
+		poolCfg, err := pgxpool.ParseConfig(cfg.Postgres.DSN)
+		if err != nil {
+			log.Printf("WARN: invalid postgres.dsn (using in-memory FinOps ledger, L2 disabled): %v", err)
+		} else {
+			poolCfg.MaxConns = cfg.Postgres.MaxConns
+			poolCfg.MinConns = cfg.Postgres.MinConns
+			poolCfg.MaxConnLifetime = cfg.Postgres.MaxConnLifetime
+
+			pgCtx, pgCancel := context.WithTimeout(context.Background(), cfg.Postgres.ConnectTimeout)
+			pool, err := pgxpool.NewWithConfig(pgCtx, poolCfg)
+			if err != nil {
+				pgCancel()
+				log.Printf("WARN: postgres connect failed (using in-memory FinOps ledger, L2 disabled): %v", err)
+			} else if pingErr := pool.Ping(pgCtx); pingErr != nil {
+				pgCancel()
+				pool.Close()
+				log.Printf("WARN: postgres ping failed (using in-memory FinOps ledger, L2 disabled): %v", pingErr)
+			} else {
+				pgCancel()
+				pgPool = pool
+				defer pgPool.Close()
+			}
+		}
+	}
+
 	if cfg.RateLimit.Enabled {
 		limiter := ratelimit.NewLimiter(rdb, cfg.RateLimit, ratelimit.RealClock{})
 		opts = append(opts, gateway.WithRateLimiter(limiter))
@@ -105,37 +139,15 @@ func main() {
 		}
 
 		var semanticStore cache.SemanticStore
-		if cfg.Cache.IsL2Enabled() && cfg.Postgres.DSN != "" {
-			poolCfg, err := pgxpool.ParseConfig(cfg.Postgres.DSN)
-			if err != nil {
-				log.Printf("WARN: invalid postgres.dsn (disabling L2 semantic cache): %v", err)
+		if cfg.Cache.IsL2Enabled() && pgPool != nil {
+			pgStore := cache.NewPgVectorStore(pgPool)
+			migCtx, migCancel := context.WithTimeout(context.Background(), 10*time.Second)
+			if migErr := pgStore.Migrate(migCtx); migErr != nil {
+				log.Printf("WARN: pgvector migration failed (disabling L2 semantic cache): %v", migErr)
 			} else {
-				poolCfg.MaxConns = cfg.Postgres.MaxConns
-				poolCfg.MinConns = cfg.Postgres.MinConns
-				poolCfg.MaxConnLifetime = cfg.Postgres.MaxConnLifetime
-
-				pgCtx, pgCancel := context.WithTimeout(context.Background(), cfg.Postgres.ConnectTimeout)
-				pool, err := pgxpool.NewWithConfig(pgCtx, poolCfg)
-				if err != nil {
-					pgCancel()
-					log.Printf("WARN: postgres connect failed (disabling L2 semantic cache): %v", err)
-				} else if pingErr := pool.Ping(pgCtx); pingErr != nil {
-					pgCancel()
-					pool.Close()
-					log.Printf("WARN: postgres ping failed (disabling L2 semantic cache): %v", pingErr)
-				} else {
-					pgStore := cache.NewPgVectorStore(pool)
-					if migErr := pgStore.Migrate(pgCtx); migErr != nil {
-						pgCancel()
-						pool.Close()
-						log.Printf("WARN: pgvector migration failed (disabling L2 semantic cache): %v", migErr)
-					} else {
-						pgCancel()
-						defer pool.Close()
-						semanticStore = pgStore
-					}
-				}
+				semanticStore = pgStore
 			}
+			migCancel()
 		}
 
 		embedder, err := cache.NewEmbedderFromConfig(cfg.Cache.Embedder, httpClient)
@@ -147,6 +159,25 @@ func main() {
 		cacheMgr := cache.NewManager(cfg.Cache, exactCache, semanticStore, embedder)
 		opts = append(opts, gateway.WithCache(cacheMgr))
 	}
+
+	// Async FinOps Metering Pipeline (buffered channel -> batched Postgres writer).
+	var ledgerStore finops.LedgerStore = finops.NewMemoryLedgerStore()
+	if pgPool != nil {
+		pgLedger := finops.NewPgLedgerStore(pgPool)
+		migCtx, migCancel := context.WithTimeout(context.Background(), 10*time.Second)
+		if migErr := pgLedger.Migrate(migCtx); migErr != nil {
+			log.Printf("WARN: usage_ledger migration failed (falling back to in-memory ledger): %v", migErr)
+		} else {
+			ledgerStore = pgLedger
+		}
+		migCancel()
+	}
+	ledgerWorker := finops.NewLedgerWorker(ledgerStore, finops.WorkerConfig{
+		BufferSize:    finops.DefaultBufferSize,
+		BatchSize:     finops.DefaultBatchSize,
+		FlushInterval: finops.DefaultFlushInterval,
+	})
+	opts = append(opts, gateway.WithFinOps(ledgerWorker, finops.DefaultPricingRegistry()))
 
 	gw, err := gateway.NewWithRouter(cfg, transport, rtr, opts...)
 	if err != nil {
@@ -168,7 +199,7 @@ func main() {
 	defer stop()
 
 	go func() {
-		log.Printf("omnigate listening on %s (providers=%d models=%d tenants=%d rate_limit=%v cache=%v)",
+		log.Printf("omnigate listening on %s (providers=%d models=%d tenants=%d rate_limit=%v cache=%v metrics=/metrics)",
 			cfg.Server.Addr, len(cfg.Providers), len(cfg.Models), len(cfg.Tenants), cfg.RateLimit.Enabled, cfg.Cache.Enabled)
 		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			log.Fatalf("omnigate server error: %v", err)
