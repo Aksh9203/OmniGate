@@ -325,7 +325,7 @@ func (cb *CircuitBreaker) Snapshot() CircuitSnapshot {
 }
 
 func (cb *CircuitBreaker) evaluateTripLocked(now time.Time) {
-	total, errs, slow, _ := cb.aggregateWindowLocked(now)
+	total, errs, slow := cb.aggregateCountsLocked(now)
 	if total < int64(cb.cfg.MinSamples) {
 		return
 	}
@@ -338,6 +338,22 @@ func (cb *CircuitBreaker) evaluateTripLocked(now time.Time) {
 		cb.halfOpenSuccesses = 0
 		cb.transitionLocked(StateOpen)
 	}
+}
+
+func (cb *CircuitBreaker) aggregateCountsLocked(now time.Time) (total, errs, slow int64) {
+	curID := cb.bucketID(now)
+	minID := curID - int64(cb.numBuckets) + 1
+
+	for i := range cb.buckets {
+		b := &cb.buckets[i]
+		if !b.valid || b.id < minID || b.id > curID {
+			continue
+		}
+		total += b.total
+		errs += b.errors
+		slow += b.slow
+	}
+	return total, errs, slow
 }
 
 func (cb *CircuitBreaker) transitionLocked(next State) {
