@@ -28,9 +28,39 @@ type Config struct {
 	Server         ServerConfig              `yaml:"server"`
 	Transport      TransportConfig           `yaml:"transport"`
 	CircuitBreaker CircuitBreakerConfig      `yaml:"circuit_breaker"`
+	Redis          RedisConfig               `yaml:"redis"`
+	RateLimit      RateLimitConfig           `yaml:"rate_limit"`
 	Providers      map[string]ProviderConfig `yaml:"providers"`
 	Models         map[string]ModelRoute     `yaml:"models"`
 	Tenants        []TenantConfig            `yaml:"tenants"`
+}
+
+// RedisConfig configures the Redis 7 connection used for atomic Lua rate limiting and L1 cache.
+type RedisConfig struct {
+	Addr         string        `yaml:"addr"`
+	Password     string        `yaml:"password"`
+	DB           int           `yaml:"db"`
+	DialTimeout  time.Duration `yaml:"dial_timeout"`
+	ReadTimeout  time.Duration `yaml:"read_timeout"`
+	WriteTimeout time.Duration `yaml:"write_timeout"`
+	PoolSize     int           `yaml:"pool_size"`
+}
+
+// RateLimitConfig configures the distributed atomic RPM + TPM rate limiter.
+type RateLimitConfig struct {
+	Enabled                 bool          `yaml:"enabled"`
+	FailOpenOnRedisError    *bool         `yaml:"fail_open_on_redis_error"`
+	DefaultMaxTokensReserve int           `yaml:"default_max_tokens_reserve"`
+	KeyPrefix               string        `yaml:"key_prefix"`
+	KeyTTL                  time.Duration `yaml:"key_ttl"`
+}
+
+// FailOpen reports whether Redis errors fail open (default true).
+func (r RateLimitConfig) FailOpen() bool {
+	if r.FailOpenOnRedisError == nil {
+		return true
+	}
+	return *r.FailOpenOnRedisError
 }
 
 // CircuitBreakerConfig configures the sliding-window TTFT-aware circuit breaker per provider.
@@ -222,6 +252,33 @@ func (c *Config) applyDefaults() {
 		c.CircuitBreaker.ProbeRequests = 3
 	}
 
+	if c.Redis.DialTimeout == 0 {
+		c.Redis.DialTimeout = 2 * time.Second
+	}
+	if c.Redis.ReadTimeout == 0 {
+		c.Redis.ReadTimeout = 1 * time.Second
+	}
+	if c.Redis.WriteTimeout == 0 {
+		c.Redis.WriteTimeout = 1 * time.Second
+	}
+	if c.Redis.PoolSize == 0 {
+		c.Redis.PoolSize = 64
+	}
+
+	if c.RateLimit.FailOpenOnRedisError == nil {
+		v := true
+		c.RateLimit.FailOpenOnRedisError = &v
+	}
+	if c.RateLimit.DefaultMaxTokensReserve == 0 {
+		c.RateLimit.DefaultMaxTokensReserve = 256
+	}
+	if c.RateLimit.KeyPrefix == "" {
+		c.RateLimit.KeyPrefix = "rl"
+	}
+	if c.RateLimit.KeyTTL == 0 {
+		c.RateLimit.KeyTTL = 2 * time.Minute
+	}
+
 	for name, p := range c.Providers {
 		if p.Type == ProviderTypeAnthropic && p.AnthropicVersion == "" {
 			p.AnthropicVersion = "2023-06-01"
@@ -300,6 +357,19 @@ func (c *Config) Validate() error {
 	}
 	if c.CircuitBreaker.ProbeRequests < 1 {
 		errs = append(errs, fmt.Errorf("circuit_breaker.probe_requests must be >= 1, got %d", c.CircuitBreaker.ProbeRequests))
+	}
+
+	if c.Redis.DB < 0 {
+		errs = append(errs, fmt.Errorf("redis.db must be >= 0, got %d", c.Redis.DB))
+	}
+	if c.RateLimit.DefaultMaxTokensReserve < 0 {
+		errs = append(errs, fmt.Errorf("rate_limit.default_max_tokens_reserve must be >= 0, got %d", c.RateLimit.DefaultMaxTokensReserve))
+	}
+	if c.RateLimit.KeyTTL <= 0 {
+		errs = append(errs, fmt.Errorf("rate_limit.key_ttl must be > 0, got %s", c.RateLimit.KeyTTL))
+	}
+	if c.RateLimit.Enabled && strings.TrimSpace(c.Redis.Addr) == "" {
+		errs = append(errs, errors.New("redis.addr must be set when rate_limit.enabled is true"))
 	}
 
 	if len(c.Providers) == 0 {

@@ -9,26 +9,39 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/Aksh9203/omnigate/internal/config"
 	"github.com/Aksh9203/omnigate/internal/openai"
 	"github.com/Aksh9203/omnigate/internal/provider"
+	"github.com/Aksh9203/omnigate/internal/ratelimit"
 	"github.com/Aksh9203/omnigate/internal/router"
 )
 
 const maxRequestBodyBytes = 10 << 20 // 10 MiB
+
+// Option configures optional Gateway subsystems (rate limiter, cache, telemetry).
+type Option func(*Gateway)
+
+// WithRateLimiter attaches an atomic Redis Lua dual-bucket rate limiter to the Gateway.
+func WithRateLimiter(l *ratelimit.Limiter) Option {
+	return func(g *Gateway) {
+		g.limiter = l
+	}
+}
 
 // Gateway is the core OmniGate HTTP reverse-proxy handler.
 type Gateway struct {
 	cfg       *config.Config
 	transport *http.Transport
 	router    *router.Router
+	limiter   *ratelimit.Limiter
 	tenants   map[string]config.TenantConfig
 }
 
 // New constructs a Gateway with its shared tuned *http.Transport, provider adapters,
 // and TTFT-aware failover router.
-func New(cfg *config.Config) (*Gateway, error) {
+func New(cfg *config.Config, opts ...Option) (*Gateway, error) {
 	if cfg == nil {
 		return nil, errors.New("nil gateway config")
 	}
@@ -52,11 +65,11 @@ func New(cfg *config.Config) (*Gateway, error) {
 		return nil, err
 	}
 
-	return NewWithRouter(cfg, transport, rtr)
+	return NewWithRouter(cfg, transport, rtr, opts...)
 }
 
 // NewWithRouter constructs a Gateway using a pre-wired *router.Router and shared *http.Transport.
-func NewWithRouter(cfg *config.Config, transport *http.Transport, rtr *router.Router) (*Gateway, error) {
+func NewWithRouter(cfg *config.Config, transport *http.Transport, rtr *router.Router, opts ...Option) (*Gateway, error) {
 	if cfg == nil {
 		return nil, errors.New("nil gateway config")
 	}
@@ -69,12 +82,18 @@ func NewWithRouter(cfg *config.Config, transport *http.Transport, rtr *router.Ro
 		tenants[t.APIKey] = t
 	}
 
-	return &Gateway{
+	gw := &Gateway{
 		cfg:       cfg,
 		transport: transport,
 		router:    rtr,
 		tenants:   tenants,
-	}, nil
+	}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(gw)
+		}
+	}
+	return gw, nil
 }
 
 // Close closes idle upstream connections held by the shared transport.
@@ -99,7 +118,12 @@ func (g *Gateway) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", g.handleHealthz)
 	mux.HandleFunc("GET /admin/circuits", g.handleCircuits)
-	mux.HandleFunc("POST /v1/chat/completions", g.handleChatCompletions)
+
+	var chatHandler http.Handler = http.HandlerFunc(g.handleChatCompletions)
+	if g.limiter != nil {
+		chatHandler = g.limiter.Middleware(g.authenticate)(chatHandler)
+	}
+	mux.Handle("POST /v1/chat/completions", chatHandler)
 	return mux
 }
 
@@ -177,8 +201,13 @@ func (g *Gateway) handleNonStreamingCompletion(
 ) {
 	res, err := g.router.ChatCompletion(r.Context(), req)
 	if err != nil {
+		g.reconcileTokens(r.Context(), 0)
 		g.writeUpstreamError(w, r.Context(), err)
 		return
+	}
+
+	if res.Response != nil && res.Response.Usage != nil {
+		g.reconcileTokens(r.Context(), res.Response.Usage.TotalTokens)
 	}
 
 	w.Header().Set("X-OmniGate-Provider", res.Provider)
@@ -208,10 +237,16 @@ func (g *Gateway) handleStreamingCompletion(
 	// 200 OK headers are NOT written until the winning provider has emitted token #1.
 	res, err := g.router.ChatCompletionStream(ctx, req)
 	if err != nil {
+		g.reconcileTokens(ctx, 0)
 		g.writeUpstreamError(w, ctx, err)
 		return
 	}
-	defer res.Stream.Close()
+	defer func() {
+		if usage := res.Stream.Usage(); usage != nil {
+			g.reconcileTokens(ctx, usage.TotalTokens)
+		}
+		_ = res.Stream.Close()
+	}()
 
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("Cache-Control", "no-cache")
@@ -257,6 +292,19 @@ func (g *Gateway) handleStreamingCompletion(
 		}
 		flusher.Flush()
 	}
+}
+
+func (g *Gateway) reconcileTokens(reqCtx context.Context, actualTokens int) {
+	if g.limiter == nil {
+		return
+	}
+	info, ok := ratelimit.FromContext(reqCtx)
+	if !ok || info.Decision.FailedOpen || info.Tenant.TPMLimit <= 0 {
+		return
+	}
+	recCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	_, _ = g.limiter.Reconcile(recCtx, info.Tenant, info.EstimatedTokens, actualTokens)
 }
 
 func (g *Gateway) writeUpstreamError(w http.ResponseWriter, ctx context.Context, err error) {
