@@ -24,23 +24,34 @@ var (
 	ErrTTFTTimeout = errors.New("upstream exceeded ttft timeout before first token")
 )
 
+// FailoverEvent records a single provider-to-provider failover transition for telemetry.
+type FailoverEvent struct {
+	FromProvider string
+	ToProvider   string
+	Reason       string
+}
+
 // CompletionResult holds the winning non-streaming response and routing telemetry.
 type CompletionResult struct {
-	Response      *openai.ChatCompletionResponse
-	Provider      string
-	Model         string
-	FailoverCount int
-	TTFT          time.Duration
+	Response         *openai.ChatCompletionResponse
+	Provider         string
+	Model            string
+	FailoverCount    int
+	Failovers        []FailoverEvent
+	TTFT             time.Duration
+	UpstreamDuration time.Duration
 }
 
 // StreamResult holds a pre-first-byte verified stream reader and routing telemetry.
 // Callers MUST invoke Stream.Close() when finished.
 type StreamResult struct {
-	Stream        provider.StreamReader
-	Provider      string
-	Model         string
-	FailoverCount int
-	TTFT          time.Duration
+	Stream           provider.StreamReader
+	Provider         string
+	Model            string
+	FailoverCount    int
+	Failovers        []FailoverEvent
+	TTFT             time.Duration
+	UpstreamDuration time.Duration
 }
 
 // Router dispatches requests across a virtual model alias's ordered provider chain with
@@ -124,10 +135,12 @@ func (r *Router) ChatCompletion(ctx context.Context, req *openai.ChatCompletionR
 	}
 
 	var (
-		skipped       []config.RouteTarget
-		attempted     int
-		failoverCount int
-		lastErr       error
+		skipped         []config.RouteTarget
+		attempted       int
+		failoverCount   int
+		failedAttempts  []FailoverEvent
+		totalUpstream   time.Duration
+		lastErr         error
 	)
 
 	for _, target := range route.Targets {
@@ -146,9 +159,18 @@ func (r *Router) ChatCompletion(ctx context.Context, req *openai.ChatCompletionR
 		}
 
 		attempted++
+		attemptStart := time.Now()
 		res, retryable, err := r.attemptCompletion(ctx, prov, cb, target, req, isProbe)
+		totalUpstream += time.Since(attemptStart)
 		if err == nil {
 			res.FailoverCount = failoverCount
+			res.UpstreamDuration = totalUpstream
+			if len(failedAttempts) > 0 {
+				for i := range failedAttempts {
+					failedAttempts[i].ToProvider = res.Provider
+				}
+				res.Failovers = failedAttempts
+			}
 			return res, nil
 		}
 		if ctx.Err() != nil {
@@ -157,6 +179,10 @@ func (r *Router) ChatCompletion(ctx context.Context, req *openai.ChatCompletionR
 		if !retryable {
 			return nil, err
 		}
+		failedAttempts = append(failedAttempts, FailoverEvent{
+			FromProvider: prov.Name(),
+			Reason:       classifyFailoverReason(err),
+		})
 		lastErr = err
 		failoverCount++
 	}
@@ -241,10 +267,12 @@ func (r *Router) ChatCompletionStream(ctx context.Context, req *openai.ChatCompl
 	}
 
 	var (
-		skipped       []config.RouteTarget
-		attempted     int
-		failoverCount int
-		lastErr       error
+		skipped         []config.RouteTarget
+		attempted       int
+		failoverCount   int
+		failedAttempts  []FailoverEvent
+		totalUpstream   time.Duration
+		lastErr         error
 	)
 
 	for _, target := range route.Targets {
@@ -263,9 +291,18 @@ func (r *Router) ChatCompletionStream(ctx context.Context, req *openai.ChatCompl
 		}
 
 		attempted++
+		attemptStart := time.Now()
 		res, retryable, err := r.attemptStream(ctx, prov, cb, target, req, isProbe)
+		totalUpstream += time.Since(attemptStart)
 		if err == nil {
 			res.FailoverCount = failoverCount
+			res.UpstreamDuration = totalUpstream
+			if len(failedAttempts) > 0 {
+				for i := range failedAttempts {
+					failedAttempts[i].ToProvider = res.Provider
+				}
+				res.Failovers = failedAttempts
+			}
 			return res, nil
 		}
 		if ctx.Err() != nil {
@@ -274,6 +311,10 @@ func (r *Router) ChatCompletionStream(ctx context.Context, req *openai.ChatCompl
 		if !retryable {
 			return nil, err
 		}
+		failedAttempts = append(failedAttempts, FailoverEvent{
+			FromProvider: prov.Name(),
+			Reason:       classifyFailoverReason(err),
+		})
 		lastErr = err
 		failoverCount++
 	}
@@ -443,6 +484,29 @@ func (r *Router) leastRecentlyFailed(targets []config.RouteTarget) config.RouteT
 		}
 	}
 	return best
+}
+
+func classifyFailoverReason(err error) string {
+	if err == nil {
+		return "unknown"
+	}
+	if errors.Is(err, ErrTTFTTimeout) {
+		return "ttft_timeout"
+	}
+	var upErr *provider.UpstreamError
+	if errors.As(err, &upErr) {
+		if upErr.StatusCode == http.StatusTooManyRequests {
+			return "http_429"
+		}
+		if upErr.StatusCode >= 500 {
+			return "http_5xx"
+		}
+		return fmt.Sprintf("http_%d", upErr.StatusCode)
+	}
+	if errors.Is(err, io.EOF) {
+		return "premature_eof"
+	}
+	return "transport_error"
 }
 
 func isRetryableError(err error) bool {

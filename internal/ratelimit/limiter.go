@@ -10,6 +10,8 @@ import (
 	"math"
 	"net/http"
 	"strconv"
+	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -131,6 +133,14 @@ func FromContext(ctx context.Context) (RequestInfo, bool) {
 // TenantLookupFunc extracts the authenticated TenantConfig from an HTTP request.
 type TenantLookupFunc func(r *http.Request) (config.TenantConfig, bool)
 
+// RejectionEvent describes a single 429 rate-limit rejection for telemetry hooks.
+type RejectionEvent struct {
+	TenantID   string
+	Feature    string
+	ModelAlias string
+	LimitType  string
+}
+
 // Limiter enforces atomic distributed RPM + TPM rate limits via Redis Lua scripts.
 type Limiter struct {
 	client    redis.UniversalClient
@@ -141,9 +151,31 @@ type Limiter struct {
 	keyTTLMs  int64
 	failOpen  bool
 
+	cbMu     sync.RWMutex
+	onReject func(RejectionEvent)
+
 	failOpenCount atomic.Int64
 	redisErrCount atomic.Int64
 	rejectedCount atomic.Int64
+}
+
+// SetOnReject registers an optional callback invoked whenever Middleware issues a 429 rejection.
+func (l *Limiter) SetOnReject(fn func(RejectionEvent)) {
+	if l == nil {
+		return
+	}
+	l.cbMu.Lock()
+	l.onReject = fn
+	l.cbMu.Unlock()
+}
+
+func (l *Limiter) notifyReject(ev RejectionEvent) {
+	l.cbMu.RLock()
+	fn := l.onReject
+	l.cbMu.RUnlock()
+	if fn != nil {
+		fn(ev)
+	}
 }
 
 // NewLimiter constructs an atomic Redis Lua dual-bucket rate limiter.
@@ -401,6 +433,16 @@ func (l *Limiter) Middleware(lookup TenantLookupFunc) func(http.Handler) http.Ha
 			WriteHeaders(w, decision)
 
 			if !decision.Allowed {
+				feature := strings.TrimSpace(r.Header.Get("X-Feature"))
+				if feature == "" {
+					feature = "default"
+				}
+				l.notifyReject(RejectionEvent{
+					TenantID:   tenant.ID,
+					Feature:    feature,
+					ModelAlias: req.Model,
+					LimitType:  decision.LimitType,
+				})
 				msg := fmt.Sprintf("rate limit exceeded (%s quota)", decision.LimitType)
 				if decision.LimitType == "" {
 					msg = "rate limit exceeded"

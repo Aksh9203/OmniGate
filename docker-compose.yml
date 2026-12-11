@@ -56,6 +56,8 @@ services:
       - prometheus
     volumes:
       - omnigate_grafanadata:/var/lib/grafana
+      - ./deploy/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./deploy/grafana/dashboards:/var/lib/grafana/dashboards:ro
 
 volumes:
   omnigate_pgdata:
