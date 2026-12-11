@@ -11,8 +11,10 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/redis/go-redis/v9"
 
+	"github.com/Aksh9203/omnigate/internal/cache"
 	"github.com/Aksh9203/omnigate/internal/config"
 	"github.com/Aksh9203/omnigate/internal/gateway"
 	"github.com/Aksh9203/omnigate/internal/provider"
@@ -58,8 +60,12 @@ func main() {
 	}
 
 	var opts []gateway.Option
-	if cfg.RateLimit.Enabled {
-		rdb := redis.NewClient(&redis.Options{
+
+	// Shared Redis client for atomic Lua rate limiting and L1 exact caching.
+	var rdb *redis.Client
+	needRedis := cfg.RateLimit.Enabled || (cfg.Cache.Enabled && cfg.Cache.IsL1Enabled())
+	if needRedis && cfg.Redis.Addr != "" {
+		rdb = redis.NewClient(&redis.Options{
 			Addr:         cfg.Redis.Addr,
 			Password:     cfg.Redis.Password,
 			DB:           cfg.Redis.DB,
@@ -78,15 +84,68 @@ func main() {
 		pingErr := rdb.Ping(pingCtx).Err()
 		pingCancel()
 		if pingErr != nil {
-			if !cfg.RateLimit.FailOpen() {
+			if cfg.RateLimit.Enabled && !cfg.RateLimit.FailOpen() {
 				transport.CloseIdleConnections()
 				log.Fatalf("redis unreachable at %q and fail_open_on_redis_error=false: %v", cfg.Redis.Addr, pingErr)
 			}
-			log.Printf("WARN: redis unreachable at %q on startup (fail-open enabled): %v", cfg.Redis.Addr, pingErr)
+			log.Printf("WARN: redis unreachable at %q on startup (continuing gracefully): %v", cfg.Redis.Addr, pingErr)
 		}
+	}
 
+	if cfg.RateLimit.Enabled {
 		limiter := ratelimit.NewLimiter(rdb, cfg.RateLimit, ratelimit.RealClock{})
 		opts = append(opts, gateway.WithRateLimiter(limiter))
+	}
+
+	// Two-tier response cache: Redis L1 exact + PostgreSQL pgvector HNSW L2 semantic cache.
+	if cfg.Cache.Enabled {
+		var exactCache cache.ExactCache
+		if cfg.Cache.IsL1Enabled() && rdb != nil {
+			exactCache = cache.NewRedisExactCache(rdb, cfg.Cache.L1KeyPrefix)
+		}
+
+		var semanticStore cache.SemanticStore
+		if cfg.Cache.IsL2Enabled() && cfg.Postgres.DSN != "" {
+			poolCfg, err := pgxpool.ParseConfig(cfg.Postgres.DSN)
+			if err != nil {
+				log.Printf("WARN: invalid postgres.dsn (disabling L2 semantic cache): %v", err)
+			} else {
+				poolCfg.MaxConns = cfg.Postgres.MaxConns
+				poolCfg.MinConns = cfg.Postgres.MinConns
+				poolCfg.MaxConnLifetime = cfg.Postgres.MaxConnLifetime
+
+				pgCtx, pgCancel := context.WithTimeout(context.Background(), cfg.Postgres.ConnectTimeout)
+				pool, err := pgxpool.NewWithConfig(pgCtx, poolCfg)
+				if err != nil {
+					pgCancel()
+					log.Printf("WARN: postgres connect failed (disabling L2 semantic cache): %v", err)
+				} else if pingErr := pool.Ping(pgCtx); pingErr != nil {
+					pgCancel()
+					pool.Close()
+					log.Printf("WARN: postgres ping failed (disabling L2 semantic cache): %v", pingErr)
+				} else {
+					pgStore := cache.NewPgVectorStore(pool)
+					if migErr := pgStore.Migrate(pgCtx); migErr != nil {
+						pgCancel()
+						pool.Close()
+						log.Printf("WARN: pgvector migration failed (disabling L2 semantic cache): %v", migErr)
+					} else {
+						pgCancel()
+						defer pool.Close()
+						semanticStore = pgStore
+					}
+				}
+			}
+		}
+
+		embedder, err := cache.NewEmbedderFromConfig(cfg.Cache.Embedder, httpClient)
+		if err != nil {
+			transport.CloseIdleConnections()
+			log.Fatalf("initialize cache embedder: %v", err)
+		}
+
+		cacheMgr := cache.NewManager(cfg.Cache, exactCache, semanticStore, embedder)
+		opts = append(opts, gateway.WithCache(cacheMgr))
 	}
 
 	gw, err := gateway.NewWithRouter(cfg, transport, rtr, opts...)
@@ -109,8 +168,8 @@ func main() {
 	defer stop()
 
 	go func() {
-		log.Printf("omnigate listening on %s (providers=%d models=%d tenants=%d rate_limit=%v)",
-			cfg.Server.Addr, len(cfg.Providers), len(cfg.Models), len(cfg.Tenants), cfg.RateLimit.Enabled)
+		log.Printf("omnigate listening on %s (providers=%d models=%d tenants=%d rate_limit=%v cache=%v)",
+			cfg.Server.Addr, len(cfg.Providers), len(cfg.Models), len(cfg.Tenants), cfg.RateLimit.Enabled, cfg.Cache.Enabled)
 		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			log.Fatalf("omnigate server error: %v", err)
 		}

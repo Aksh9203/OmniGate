@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Aksh9203/omnigate/internal/cache"
 	"github.com/Aksh9203/omnigate/internal/config"
 	"github.com/Aksh9203/omnigate/internal/openai"
 	"github.com/Aksh9203/omnigate/internal/provider"
@@ -30,12 +31,20 @@ func WithRateLimiter(l *ratelimit.Limiter) Option {
 	}
 }
 
+// WithCache attaches a tenant-isolated Two-Tier (Redis L1 + pgvector L2) cache manager.
+func WithCache(m *cache.Manager) Option {
+	return func(g *Gateway) {
+		g.cache = m
+	}
+}
+
 // Gateway is the core OmniGate HTTP reverse-proxy handler.
 type Gateway struct {
 	cfg       *config.Config
 	transport *http.Transport
 	router    *router.Router
 	limiter   *ratelimit.Limiter
+	cache     *cache.Manager
 	tenants   map[string]config.TenantConfig
 }
 
@@ -96,8 +105,11 @@ func NewWithRouter(cfg *config.Config, transport *http.Transport, rtr *router.Ro
 	return gw, nil
 }
 
-// Close closes idle upstream connections held by the shared transport.
+// Close gracefully drains async cache workers and closes idle upstream connections.
 func (g *Gateway) Close() {
+	if g.cache != nil {
+		g.cache.Close()
+	}
 	if g.transport != nil {
 		g.transport.CloseIdleConnections()
 	}
@@ -186,11 +198,42 @@ func (g *Gateway) handleChatCompletions(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
+	// Two-Tier Cache Lookup BEFORE hitting upstream providers.
+	var cacheRes cache.LookupResult
+	if g.cache != nil {
+		cacheRes = g.cache.Lookup(r.Context(), tenant.ID, &req, r.Header)
+		if (cacheRes.Status == cache.StatusHitL1 || cacheRes.Status == cache.StatusHitL2) && cacheRes.Response != nil {
+			// Cache hits spend 0 upstream LLM tokens -> refund reserved TPM quota.
+			g.reconcileTokens(r.Context(), 0)
+			if req.Stream {
+				flusher, ok := w.(http.Flusher)
+				if !ok {
+					writeOpenAIError(w, http.StatusInternalServerError, "streaming unsupported by server response writer", "server_error", "streaming_unsupported")
+					return
+				}
+				cache.WriteSSEReplay(r.Context(), w, flusher, cacheRes, tenant.ID)
+				return
+			}
+			cache.WriteCacheHeaders(w, cacheRes)
+			w.Header().Set("X-OmniGate-Provider", "cache")
+			if cacheRes.Response.Model != "" {
+				w.Header().Set("X-OmniGate-Model", cacheRes.Response.Model)
+			}
+			w.Header().Set("X-OmniGate-Failover-Count", "0")
+			w.Header().Set("X-OmniGate-TTFT-Ms", "0")
+			if tenant.ID != "" {
+				w.Header().Set("X-OmniGate-Tenant", tenant.ID)
+			}
+			writeJSON(w, http.StatusOK, cacheRes.Response)
+			return
+		}
+	}
+
 	if req.Stream {
-		g.handleStreamingCompletion(w, r, tenant, &req)
+		g.handleStreamingCompletion(w, r, tenant, &req, cacheRes)
 		return
 	}
-	g.handleNonStreamingCompletion(w, r, tenant, &req)
+	g.handleNonStreamingCompletion(w, r, tenant, &req, cacheRes)
 }
 
 func (g *Gateway) handleNonStreamingCompletion(
@@ -198,6 +241,7 @@ func (g *Gateway) handleNonStreamingCompletion(
 	r *http.Request,
 	tenant config.TenantConfig,
 	req *openai.ChatCompletionRequest,
+	cacheRes cache.LookupResult,
 ) {
 	res, err := g.router.ChatCompletion(r.Context(), req)
 	if err != nil {
@@ -209,7 +253,11 @@ func (g *Gateway) handleNonStreamingCompletion(
 	if res.Response != nil && res.Response.Usage != nil {
 		g.reconcileTokens(r.Context(), res.Response.Usage.TotalTokens)
 	}
+	if g.cache != nil && cacheRes.Key.Eligible {
+		g.cache.StoreAsync(cacheRes.Key, res.Response)
+	}
 
+	cache.WriteCacheHeaders(w, cacheRes)
 	w.Header().Set("X-OmniGate-Provider", res.Provider)
 	w.Header().Set("X-OmniGate-Model", res.Model)
 	w.Header().Set("X-OmniGate-Failover-Count", strconv.Itoa(res.FailoverCount))
@@ -225,6 +273,7 @@ func (g *Gateway) handleStreamingCompletion(
 	r *http.Request,
 	tenant config.TenantConfig,
 	req *openai.ChatCompletionRequest,
+	cacheRes cache.LookupResult,
 ) {
 	flusher, ok := w.(http.Flusher)
 	if !ok {
@@ -252,6 +301,7 @@ func (g *Gateway) handleStreamingCompletion(
 	w.Header().Set("Cache-Control", "no-cache")
 	w.Header().Set("Connection", "keep-alive")
 	w.Header().Set("X-Accel-Buffering", "no")
+	cache.WriteCacheHeaders(w, cacheRes)
 	w.Header().Set("X-OmniGate-Provider", res.Provider)
 	w.Header().Set("X-OmniGate-Model", res.Model)
 	w.Header().Set("X-OmniGate-Failover-Count", strconv.Itoa(res.FailoverCount))
@@ -261,6 +311,17 @@ func (g *Gateway) handleStreamingCompletion(
 	}
 	w.WriteHeader(http.StatusOK)
 	flusher.Flush()
+
+	// Lightweight non-blocking accumulator for async cache write-back after stream EOF.
+	shouldAccumulate := g.cache != nil && cacheRes.Key.Eligible
+	var (
+		accID        string
+		accModel     string
+		accCreated   int64
+		accFinish    string
+		accToolCalls bool
+		accContent   strings.Builder
+	)
 
 	for {
 		if ctx.Err() != nil {
@@ -272,6 +333,33 @@ func (g *Gateway) handleStreamingCompletion(
 			if errors.Is(err, io.EOF) {
 				_, _ = fmt.Fprint(w, "data: [DONE]\n\n")
 				flusher.Flush()
+
+				if shouldAccumulate && !accToolCalls && accContent.Len() > 0 {
+					if accModel == "" {
+						accModel = res.Model
+					}
+					if accFinish == "" {
+						accFinish = "stop"
+					}
+					assembled := &openai.ChatCompletionResponse{
+						ID:      accID,
+						Object:  "chat.completion",
+						Created: accCreated,
+						Model:   accModel,
+						Choices: []openai.Choice{
+							{
+								Index: 0,
+								Message: openai.Message{
+									Role:    "assistant",
+									Content: openai.StringContent(accContent.String()),
+								},
+								FinishReason: openai.StringPtr(accFinish),
+							},
+						},
+						Usage: res.Stream.Usage(),
+					}
+					g.cache.StoreAsync(cacheRes.Key, assembled)
+				}
 				return
 			}
 			if ctx.Err() != nil {
@@ -281,6 +369,32 @@ func (g *Gateway) handleStreamingCompletion(
 			_, _ = fmt.Fprintf(w, "data: %s\n\ndata: [DONE]\n\n", errPayload)
 			flusher.Flush()
 			return
+		}
+
+		if shouldAccumulate {
+			if accID == "" && chunk.ID != "" {
+				accID = chunk.ID
+			}
+			if accModel == "" && chunk.Model != "" {
+				accModel = chunk.Model
+			}
+			if accCreated == 0 && chunk.Created != 0 {
+				accCreated = chunk.Created
+			}
+			for _, ch := range chunk.Choices {
+				if len(ch.Delta.ToolCalls) > 0 {
+					accToolCalls = true
+				}
+				if ch.Delta.Content != nil {
+					accContent.WriteString(*ch.Delta.Content)
+				}
+				if ch.FinishReason != nil && *ch.FinishReason != "" {
+					accFinish = *ch.FinishReason
+					if accFinish == "tool_calls" || accFinish == "function_call" || accFinish == "content_filter" {
+						accToolCalls = true
+					}
+				}
+			}
 		}
 
 		payload, err := json.Marshal(chunk)

@@ -42,6 +42,32 @@ rate_limit:
   key_prefix: "rl"
   key_ttl: 2m
 
+postgres:
+  dsn: "${POSTGRES_DSN:-postgres://omnigate:omnigate@127.0.0.1:5432/omnigate?sslmode=disable}"
+  max_conns: 16
+  min_conns: 2
+  max_conn_lifetime: 30m
+  connect_timeout: 5s
+
+cache:
+  enabled: true
+  l1_enabled: true
+  l1_ttl: 15m
+  l1_key_prefix: "cache:l1"
+  l2_enabled: true
+  l2_ttl: 1h
+  similarity_threshold: 0.95
+  max_temperature: 0.2
+  write_workers: 4
+  write_queue_size: 256
+  embedder:
+    type: "${EMBEDDER_TYPE:-mock}"
+    base_url: "${EMBEDDER_BASE_URL:-http://127.0.0.1:11434}"
+    api_key: "${EMBEDDER_API_KEY:-}"
+    model: "${EMBEDDER_MODEL:-text-embedding-3-small}"
+    dimensions: 384
+    timeout: 5s
+
 providers:
   openai-primary:
     type: openai
