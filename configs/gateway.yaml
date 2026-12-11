@@ -16,6 +16,16 @@ transport:
   dial_timeout: 5s
   tls_handshake_timeout: 10s
 
+circuit_breaker:
+  window: 30s
+  bucket_duration: 1s
+  min_samples: 5
+  max_error_rate: 0.30
+  ttft_slo: 1500ms
+  max_slow_rate: 0.50
+  open_cooldown: 15s
+  probe_requests: 3
+
 providers:
   openai-primary:
     type: openai

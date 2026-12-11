@@ -12,6 +12,8 @@ import (
 
 	"github.com/Aksh9203/omnigate/internal/config"
 	"github.com/Aksh9203/omnigate/internal/gateway"
+	"github.com/Aksh9203/omnigate/internal/provider"
+	"github.com/Aksh9203/omnigate/internal/router"
 )
 
 func main() {
@@ -32,8 +34,28 @@ func main() {
 		cfg.Server.Addr = *addrOverride
 	}
 
-	gw, err := gateway.New(cfg)
+	transport := provider.NewTransport(cfg.Transport)
+	httpClient := provider.NewHTTPClient(transport)
+
+	providers := make(map[string]provider.Provider, len(cfg.Providers))
+	for name, pCfg := range cfg.Providers {
+		p, err := provider.NewFromConfig(name, pCfg, httpClient)
+		if err != nil {
+			transport.CloseIdleConnections()
+			log.Fatalf("initialize provider %q: %v", name, err)
+		}
+		providers[name] = p
+	}
+
+	rtr, err := router.New(cfg, providers, router.RealClock{})
 	if err != nil {
+		transport.CloseIdleConnections()
+		log.Fatalf("initialize router: %v", err)
+	}
+
+	gw, err := gateway.NewWithRouter(cfg, transport, rtr)
+	if err != nil {
+		transport.CloseIdleConnections()
 		log.Fatalf("initialize gateway: %v", err)
 	}
 	defer gw.Close()
