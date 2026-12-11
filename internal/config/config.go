@@ -25,11 +25,24 @@ const (
 
 // Config is the top-level OmniGate configuration loaded from YAML.
 type Config struct {
-	Server    ServerConfig              `yaml:"server"`
-	Transport TransportConfig           `yaml:"transport"`
-	Providers map[string]ProviderConfig `yaml:"providers"`
-	Models    map[string]ModelRoute     `yaml:"models"`
-	Tenants   []TenantConfig            `yaml:"tenants"`
+	Server         ServerConfig              `yaml:"server"`
+	Transport      TransportConfig           `yaml:"transport"`
+	CircuitBreaker CircuitBreakerConfig      `yaml:"circuit_breaker"`
+	Providers      map[string]ProviderConfig `yaml:"providers"`
+	Models         map[string]ModelRoute     `yaml:"models"`
+	Tenants        []TenantConfig            `yaml:"tenants"`
+}
+
+// CircuitBreakerConfig configures the sliding-window TTFT-aware circuit breaker per provider.
+type CircuitBreakerConfig struct {
+	Window         time.Duration `yaml:"window"`
+	BucketDuration time.Duration `yaml:"bucket_duration"`
+	MinSamples     int           `yaml:"min_samples"`
+	MaxErrorRate   float64       `yaml:"max_error_rate"`
+	TTFTSLO        time.Duration `yaml:"ttft_slo"`
+	MaxSlowRate    float64       `yaml:"max_slow_rate"`
+	OpenCooldown   time.Duration `yaml:"open_cooldown"`
+	ProbeRequests  int           `yaml:"probe_requests"`
 }
 
 // ServerConfig configures the inbound HTTP listener.
@@ -184,6 +197,31 @@ func (c *Config) applyDefaults() {
 		c.Transport.TLSHandshakeTimeout = 10 * time.Second
 	}
 
+	if c.CircuitBreaker.Window == 0 {
+		c.CircuitBreaker.Window = 30 * time.Second
+	}
+	if c.CircuitBreaker.BucketDuration == 0 {
+		c.CircuitBreaker.BucketDuration = 1 * time.Second
+	}
+	if c.CircuitBreaker.MinSamples == 0 {
+		c.CircuitBreaker.MinSamples = 5
+	}
+	if c.CircuitBreaker.MaxErrorRate == 0 {
+		c.CircuitBreaker.MaxErrorRate = 0.30
+	}
+	if c.CircuitBreaker.TTFTSLO == 0 {
+		c.CircuitBreaker.TTFTSLO = 1500 * time.Millisecond
+	}
+	if c.CircuitBreaker.MaxSlowRate == 0 {
+		c.CircuitBreaker.MaxSlowRate = 0.50
+	}
+	if c.CircuitBreaker.OpenCooldown == 0 {
+		c.CircuitBreaker.OpenCooldown = 15 * time.Second
+	}
+	if c.CircuitBreaker.ProbeRequests == 0 {
+		c.CircuitBreaker.ProbeRequests = 3
+	}
+
 	for name, p := range c.Providers {
 		if p.Type == ProviderTypeAnthropic && p.AnthropicVersion == "" {
 			p.AnthropicVersion = "2023-06-01"
@@ -237,6 +275,31 @@ func (c *Config) Validate() error {
 	}
 	if c.Transport.DialTimeout <= 0 {
 		errs = append(errs, fmt.Errorf("transport.dial_timeout must be > 0, got %s", c.Transport.DialTimeout))
+	}
+
+	if c.CircuitBreaker.Window <= 0 {
+		errs = append(errs, fmt.Errorf("circuit_breaker.window must be > 0, got %s", c.CircuitBreaker.Window))
+	}
+	if c.CircuitBreaker.BucketDuration <= 0 || c.CircuitBreaker.BucketDuration > c.CircuitBreaker.Window {
+		errs = append(errs, fmt.Errorf("circuit_breaker.bucket_duration must be > 0 and <= window, got %s", c.CircuitBreaker.BucketDuration))
+	}
+	if c.CircuitBreaker.MinSamples < 1 {
+		errs = append(errs, fmt.Errorf("circuit_breaker.min_samples must be >= 1, got %d", c.CircuitBreaker.MinSamples))
+	}
+	if c.CircuitBreaker.MaxErrorRate <= 0 || c.CircuitBreaker.MaxErrorRate > 1 {
+		errs = append(errs, fmt.Errorf("circuit_breaker.max_error_rate must be in (0, 1], got %v", c.CircuitBreaker.MaxErrorRate))
+	}
+	if c.CircuitBreaker.TTFTSLO <= 0 {
+		errs = append(errs, fmt.Errorf("circuit_breaker.ttft_slo must be > 0, got %s", c.CircuitBreaker.TTFTSLO))
+	}
+	if c.CircuitBreaker.MaxSlowRate <= 0 || c.CircuitBreaker.MaxSlowRate > 1 {
+		errs = append(errs, fmt.Errorf("circuit_breaker.max_slow_rate must be in (0, 1], got %v", c.CircuitBreaker.MaxSlowRate))
+	}
+	if c.CircuitBreaker.OpenCooldown <= 0 {
+		errs = append(errs, fmt.Errorf("circuit_breaker.open_cooldown must be > 0, got %s", c.CircuitBreaker.OpenCooldown))
+	}
+	if c.CircuitBreaker.ProbeRequests < 1 {
+		errs = append(errs, fmt.Errorf("circuit_breaker.probe_requests must be >= 1, got %d", c.CircuitBreaker.ProbeRequests))
 	}
 
 	if len(c.Providers) == 0 {

@@ -13,6 +13,7 @@ import (
 	"github.com/Aksh9203/omnigate/internal/config"
 	"github.com/Aksh9203/omnigate/internal/openai"
 	"github.com/Aksh9203/omnigate/internal/provider"
+	"github.com/Aksh9203/omnigate/internal/router"
 )
 
 const maxRequestBodyBytes = 10 << 20 // 10 MiB
@@ -21,12 +22,12 @@ const maxRequestBodyBytes = 10 << 20 // 10 MiB
 type Gateway struct {
 	cfg       *config.Config
 	transport *http.Transport
-	client    *http.Client
-	providers map[string]provider.Provider
+	router    *router.Router
 	tenants   map[string]config.TenantConfig
 }
 
-// New constructs a Gateway backed by a single shared, tuned *http.Transport.
+// New constructs a Gateway with its shared tuned *http.Transport, provider adapters,
+// and TTFT-aware failover router.
 func New(cfg *config.Config) (*Gateway, error) {
 	if cfg == nil {
 		return nil, errors.New("nil gateway config")
@@ -45,6 +46,24 @@ func New(cfg *config.Config) (*Gateway, error) {
 		providers[name] = p
 	}
 
+	rtr, err := router.New(cfg, providers, nil)
+	if err != nil {
+		transport.CloseIdleConnections()
+		return nil, err
+	}
+
+	return NewWithRouter(cfg, transport, rtr)
+}
+
+// NewWithRouter constructs a Gateway using a pre-wired *router.Router and shared *http.Transport.
+func NewWithRouter(cfg *config.Config, transport *http.Transport, rtr *router.Router) (*Gateway, error) {
+	if cfg == nil {
+		return nil, errors.New("nil gateway config")
+	}
+	if rtr == nil {
+		return nil, errors.New("nil router")
+	}
+
 	tenants := make(map[string]config.TenantConfig, len(cfg.Tenants))
 	for _, t := range cfg.Tenants {
 		tenants[t.APIKey] = t
@@ -53,8 +72,7 @@ func New(cfg *config.Config) (*Gateway, error) {
 	return &Gateway{
 		cfg:       cfg,
 		transport: transport,
-		client:    client,
-		providers: providers,
+		router:    rtr,
 		tenants:   tenants,
 	}, nil
 }
@@ -71,10 +89,16 @@ func (g *Gateway) Transport() *http.Transport {
 	return g.transport
 }
 
-// Handler returns the HTTP mux exposing /healthz and /v1/chat/completions.
+// Router exposes the failover router for circuit breaker inspection and metrics.
+func (g *Gateway) Router() *router.Router {
+	return g.router
+}
+
+// Handler returns the HTTP mux exposing /healthz, /admin/circuits, and /v1/chat/completions.
 func (g *Gateway) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", g.handleHealthz)
+	mux.HandleFunc("GET /admin/circuits", g.handleCircuits)
 	mux.HandleFunc("POST /v1/chat/completions", g.handleChatCompletions)
 	return mux
 }
@@ -84,6 +108,10 @@ func (g *Gateway) handleHealthz(w http.ResponseWriter, _ *http.Request) {
 		"status":  "ok",
 		"service": "omnigate",
 	})
+}
+
+func (g *Gateway) handleCircuits(w http.ResponseWriter, _ *http.Request) {
+	writeJSON(w, http.StatusOK, g.router.Snapshots())
 }
 
 func (g *Gateway) authenticate(r *http.Request) (config.TenantConfig, bool) {
@@ -134,58 +162,40 @@ func (g *Gateway) handleChatCompletions(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
-	route, exists := g.cfg.Models[req.Model]
-	if !exists || len(route.Targets) == 0 {
-		writeOpenAIError(w, http.StatusNotFound, fmt.Sprintf("unknown model alias %q", req.Model), "invalid_request_error", "model_not_found")
-		return
-	}
-
-	target := route.Targets[0]
-	prov, exists := g.providers[target.Provider]
-	if !exists {
-		writeOpenAIError(w, http.StatusInternalServerError, fmt.Sprintf("provider %q not initialized", target.Provider), "server_error", "provider_unavailable")
-		return
-	}
-
-	upstreamReq := req.Clone()
-	upstreamReq.Model = target.Model
-
 	if req.Stream {
-		g.handleStreamingCompletion(w, r, tenant, prov, target, upstreamReq)
+		g.handleStreamingCompletion(w, r, tenant, &req)
 		return
 	}
-	g.handleNonStreamingCompletion(w, r, tenant, prov, target, upstreamReq)
+	g.handleNonStreamingCompletion(w, r, tenant, &req)
 }
 
 func (g *Gateway) handleNonStreamingCompletion(
 	w http.ResponseWriter,
 	r *http.Request,
 	tenant config.TenantConfig,
-	prov provider.Provider,
-	target config.RouteTarget,
-	upstreamReq *openai.ChatCompletionRequest,
+	req *openai.ChatCompletionRequest,
 ) {
-	resp, err := prov.ChatCompletion(r.Context(), upstreamReq)
+	res, err := g.router.ChatCompletion(r.Context(), req)
 	if err != nil {
 		g.writeUpstreamError(w, r.Context(), err)
 		return
 	}
 
-	w.Header().Set("X-OmniGate-Provider", prov.Name())
-	w.Header().Set("X-OmniGate-Model", target.Model)
+	w.Header().Set("X-OmniGate-Provider", res.Provider)
+	w.Header().Set("X-OmniGate-Model", res.Model)
+	w.Header().Set("X-OmniGate-Failover-Count", strconv.Itoa(res.FailoverCount))
+	w.Header().Set("X-OmniGate-TTFT-Ms", strconv.FormatInt(res.TTFT.Milliseconds(), 10))
 	if tenant.ID != "" {
 		w.Header().Set("X-OmniGate-Tenant", tenant.ID)
 	}
-	writeJSON(w, http.StatusOK, resp)
+	writeJSON(w, http.StatusOK, res.Response)
 }
 
 func (g *Gateway) handleStreamingCompletion(
 	w http.ResponseWriter,
 	r *http.Request,
 	tenant config.TenantConfig,
-	prov provider.Provider,
-	target config.RouteTarget,
-	upstreamReq *openai.ChatCompletionRequest,
+	req *openai.ChatCompletionRequest,
 ) {
 	flusher, ok := w.(http.Flusher)
 	if !ok {
@@ -194,19 +204,23 @@ func (g *Gateway) handleStreamingCompletion(
 	}
 
 	ctx := r.Context()
-	stream, err := prov.ChatCompletionStream(ctx, upstreamReq)
+	// Pre-first-byte buffering happens inside router.ChatCompletionStream:
+	// 200 OK headers are NOT written until the winning provider has emitted token #1.
+	res, err := g.router.ChatCompletionStream(ctx, req)
 	if err != nil {
 		g.writeUpstreamError(w, ctx, err)
 		return
 	}
-	defer stream.Close()
+	defer res.Stream.Close()
 
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("Cache-Control", "no-cache")
 	w.Header().Set("Connection", "keep-alive")
 	w.Header().Set("X-Accel-Buffering", "no")
-	w.Header().Set("X-OmniGate-Provider", prov.Name())
-	w.Header().Set("X-OmniGate-Model", target.Model)
+	w.Header().Set("X-OmniGate-Provider", res.Provider)
+	w.Header().Set("X-OmniGate-Model", res.Model)
+	w.Header().Set("X-OmniGate-Failover-Count", strconv.Itoa(res.FailoverCount))
+	w.Header().Set("X-OmniGate-TTFT-Ms", strconv.FormatInt(res.TTFT.Milliseconds(), 10))
 	if tenant.ID != "" {
 		w.Header().Set("X-OmniGate-Tenant", tenant.ID)
 	}
@@ -218,7 +232,7 @@ func (g *Gateway) handleStreamingCompletion(
 			return
 		}
 
-		chunk, err := stream.Recv()
+		chunk, err := res.Stream.Recv()
 		if err != nil {
 			if errors.Is(err, io.EOF) {
 				_, _ = fmt.Fprint(w, "data: [DONE]\n\n")
@@ -228,7 +242,6 @@ func (g *Gateway) handleStreamingCompletion(
 			if ctx.Err() != nil {
 				return
 			}
-			// Mid-stream upstream error: send an OpenAI-formatted SSE error frame and terminate cleanly.
 			errPayload, _ := json.Marshal(openai.NewErrorResponse(err.Error(), "upstream_error", "stream_error"))
 			_, _ = fmt.Fprintf(w, "data: %s\n\ndata: [DONE]\n\n", errPayload)
 			flusher.Flush()
@@ -248,7 +261,18 @@ func (g *Gateway) handleStreamingCompletion(
 
 func (g *Gateway) writeUpstreamError(w http.ResponseWriter, ctx context.Context, err error) {
 	if ctx.Err() != nil {
-		// Client disconnected or canceled request.
+		return
+	}
+	if errors.Is(err, router.ErrUnknownModel) {
+		writeOpenAIError(w, http.StatusNotFound, err.Error(), "invalid_request_error", "model_not_found")
+		return
+	}
+	if errors.Is(err, router.ErrTTFTTimeout) {
+		writeOpenAIError(w, http.StatusGatewayTimeout, err.Error(), "upstream_error", "ttft_timeout")
+		return
+	}
+	if errors.Is(err, router.ErrNoProvidersAvailable) {
+		writeOpenAIError(w, http.StatusServiceUnavailable, err.Error(), "upstream_error", "providers_unavailable")
 		return
 	}
 	var upErr *provider.UpstreamError
