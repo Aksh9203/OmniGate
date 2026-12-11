@@ -26,6 +26,22 @@ circuit_breaker:
   open_cooldown: 15s
   probe_requests: 3
 
+redis:
+  addr: "${REDIS_ADDR:-127.0.0.1:6379}"
+  password: "${REDIS_PASSWORD:-}"
+  db: 0
+  dial_timeout: 2s
+  read_timeout: 1s
+  write_timeout: 1s
+  pool_size: 64
+
+rate_limit:
+  enabled: true
+  fail_open_on_redis_error: true
+  default_max_tokens_reserve: 256
+  key_prefix: "rl"
+  key_ttl: 2m
+
 providers:
   openai-primary:
     type: openai

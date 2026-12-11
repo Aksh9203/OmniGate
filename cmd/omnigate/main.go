@@ -9,10 +9,14 @@ import (
 	"os"
 	"os/signal"
 	"syscall"
+	"time"
+
+	"github.com/redis/go-redis/v9"
 
 	"github.com/Aksh9203/omnigate/internal/config"
 	"github.com/Aksh9203/omnigate/internal/gateway"
 	"github.com/Aksh9203/omnigate/internal/provider"
+	"github.com/Aksh9203/omnigate/internal/ratelimit"
 	"github.com/Aksh9203/omnigate/internal/router"
 )
 
@@ -53,7 +57,39 @@ func main() {
 		log.Fatalf("initialize router: %v", err)
 	}
 
-	gw, err := gateway.NewWithRouter(cfg, transport, rtr)
+	var opts []gateway.Option
+	if cfg.RateLimit.Enabled {
+		rdb := redis.NewClient(&redis.Options{
+			Addr:         cfg.Redis.Addr,
+			Password:     cfg.Redis.Password,
+			DB:           cfg.Redis.DB,
+			DialTimeout:  cfg.Redis.DialTimeout,
+			ReadTimeout:  cfg.Redis.ReadTimeout,
+			WriteTimeout: cfg.Redis.WriteTimeout,
+			PoolSize:     cfg.Redis.PoolSize,
+		})
+		defer func() {
+			if err := rdb.Close(); err != nil {
+				log.Printf("redis close error: %v", err)
+			}
+		}()
+
+		pingCtx, pingCancel := context.WithTimeout(context.Background(), 2*time.Second)
+		pingErr := rdb.Ping(pingCtx).Err()
+		pingCancel()
+		if pingErr != nil {
+			if !cfg.RateLimit.FailOpen() {
+				transport.CloseIdleConnections()
+				log.Fatalf("redis unreachable at %q and fail_open_on_redis_error=false: %v", cfg.Redis.Addr, pingErr)
+			}
+			log.Printf("WARN: redis unreachable at %q on startup (fail-open enabled): %v", cfg.Redis.Addr, pingErr)
+		}
+
+		limiter := ratelimit.NewLimiter(rdb, cfg.RateLimit, ratelimit.RealClock{})
+		opts = append(opts, gateway.WithRateLimiter(limiter))
+	}
+
+	gw, err := gateway.NewWithRouter(cfg, transport, rtr, opts...)
 	if err != nil {
 		transport.CloseIdleConnections()
 		log.Fatalf("initialize gateway: %v", err)
@@ -73,8 +109,8 @@ func main() {
 	defer stop()
 
 	go func() {
-		log.Printf("omnigate listening on %s (providers=%d models=%d tenants=%d)",
-			cfg.Server.Addr, len(cfg.Providers), len(cfg.Models), len(cfg.Tenants))
+		log.Printf("omnigate listening on %s (providers=%d models=%d tenants=%d rate_limit=%v)",
+			cfg.Server.Addr, len(cfg.Providers), len(cfg.Models), len(cfg.Tenants), cfg.RateLimit.Enabled)
 		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			log.Fatalf("omnigate server error: %v", err)
 		}
