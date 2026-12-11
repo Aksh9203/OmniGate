@@ -1,0 +1,103 @@
+server:
+  addr: ":8080"
+  read_header_timeout: 10s
+  read_timeout: 60s
+  # WriteTimeout is 0 so long-lived SSE streams are controlled by request context, not prematurely killed.
+  write_timeout: 0s
+  idle_timeout: 120s
+  shutdown_timeout: 15s
+
+transport:
+  max_idle_conns: 512
+  max_idle_conns_per_host: 128
+  max_conns_per_host: 0
+  idle_conn_timeout: 90s
+  response_header_timeout: 30s
+  dial_timeout: 5s
+  tls_handshake_timeout: 10s
+
+providers:
+  openai-primary:
+    type: openai
+    base_url: "${OPENAI_BASE_URL:-http://127.0.0.1:9000}"
+    api_key: "${OPENAI_API_KEY:-mock-openai-key}"
+    timeout: 60s
+
+  anthropic-fallback:
+    type: anthropic
+    base_url: "${ANTHROPIC_BASE_URL:-http://127.0.0.1:9000}"
+    api_key: "${ANTHROPIC_API_KEY:-mock-anthropic-key}"
+    anthropic_version: "2023-06-01"
+    timeout: 60s
+
+  bedrock-fallback:
+    type: bedrock
+    base_url: "${BEDROCK_BASE_URL:-http://127.0.0.1:9000}"
+    aws_region: "${AWS_REGION:-us-east-1}"
+    aws_access_key_id: "${AWS_ACCESS_KEY_ID:-}"
+    aws_secret_access_key: "${AWS_SECRET_ACCESS_KEY:-}"
+    timeout: 60s
+
+  ollama-local:
+    type: ollama
+    base_url: "${OLLAMA_BASE_URL:-http://127.0.0.1:9000}"
+    api_key: "${OLLAMA_API_KEY:-ollama}"
+    timeout: 60s
+
+models:
+  smart-fast:
+    targets:
+      - provider: openai-primary
+        model: "gpt-4o-mini"
+        priority: 1
+        ttft_timeout: 1500ms
+      - provider: anthropic-fallback
+        model: "claude-3-5-haiku-20241022"
+        priority: 2
+        ttft_timeout: 2000ms
+      - provider: bedrock-fallback
+        model: "anthropic.claude-3-5-haiku-20241022-v1:0"
+        priority: 3
+        ttft_timeout: 2500ms
+      - provider: ollama-local
+        model: "llama3.2"
+        priority: 4
+        ttft_timeout: 3000ms
+
+  claude-fast:
+    targets:
+      - provider: anthropic-fallback
+        model: "claude-3-5-haiku-20241022"
+        priority: 1
+        ttft_timeout: 2000ms
+      - provider: openai-primary
+        model: "gpt-4o-mini"
+        priority: 2
+        ttft_timeout: 1500ms
+
+  local-fast:
+    targets:
+      - provider: ollama-local
+        model: "llama3.2"
+        priority: 1
+        ttft_timeout: 3000ms
+
+tenants:
+  - id: "tenant-acme"
+    name: "Acme Corp"
+    api_key: "${TENANT_ACME_KEY:-tenant-acme-key}"
+    tier: "pro"
+    rpm_limit: 600
+    tpm_limit: 200000
+  - id: "tenant-free"
+    name: "Free Tier Demo"
+    api_key: "${TENANT_FREE_KEY:-tenant-free-key}"
+    tier: "free"
+    rpm_limit: 60
+    tpm_limit: 20000
+  - id: "tenant-enterprise"
+    name: "Enterprise Corp"
+    api_key: "${TENANT_ENTERPRISE_KEY:-tenant-enterprise-key}"
+    tier: "enterprise"
+    rpm_limit: 3000
+    tpm_limit: 2000000
