@@ -322,6 +322,7 @@ func (g *Gateway) handleChatCompletions(w http.ResponseWriter, r *http.Request) 
 					writeOpenAIError(w, http.StatusInternalServerError, "streaming unsupported by server response writer", "server_error", "streaming_unsupported")
 					return
 				}
+				w.Header().Set("X-OmniGate-Proxy-Overhead-Ms", formatMs(time.Since(reqStart)))
 				cache.WriteSSEReplay(r.Context(), w, flusher, cacheRes, tenant.ID)
 			} else {
 				cache.WriteCacheHeaders(w, cacheRes)
@@ -331,6 +332,7 @@ func (g *Gateway) handleChatCompletions(w http.ResponseWriter, r *http.Request) 
 				}
 				w.Header().Set("X-OmniGate-Failover-Count", "0")
 				w.Header().Set("X-OmniGate-TTFT-Ms", "0")
+				w.Header().Set("X-OmniGate-Proxy-Overhead-Ms", formatMs(time.Since(reqStart)))
 				if tenant.ID != "" {
 					w.Header().Set("X-OmniGate-Tenant", tenant.ID)
 				}
@@ -382,6 +384,7 @@ func (g *Gateway) handleNonStreamingCompletion(
 	w.Header().Set("X-OmniGate-Model", res.Model)
 	w.Header().Set("X-OmniGate-Failover-Count", strconv.Itoa(res.FailoverCount))
 	w.Header().Set("X-OmniGate-TTFT-Ms", strconv.FormatInt(res.TTFT.Milliseconds(), 10))
+	w.Header().Set("X-OmniGate-Proxy-Overhead-Ms", formatMs(time.Since(reqStart)-res.UpstreamDuration))
 	if tenant.ID != "" {
 		w.Header().Set("X-OmniGate-Tenant", tenant.ID)
 	}
@@ -450,6 +453,7 @@ func (g *Gateway) handleStreamingCompletion(
 	w.Header().Set("X-OmniGate-Model", res.Model)
 	w.Header().Set("X-OmniGate-Failover-Count", strconv.Itoa(res.FailoverCount))
 	w.Header().Set("X-OmniGate-TTFT-Ms", strconv.FormatInt(res.TTFT.Milliseconds(), 10))
+	w.Header().Set("X-OmniGate-Proxy-Overhead-Ms", formatMs(time.Since(reqStart)-res.UpstreamDuration))
 	if tenant.ID != "" {
 		w.Header().Set("X-OmniGate-Tenant", tenant.ID)
 	}
@@ -708,6 +712,13 @@ func (g *Gateway) writeUpstreamError(w http.ResponseWriter, ctx context.Context,
 	}
 	writeOpenAIError(w, http.StatusBadGateway, err.Error(), "upstream_error", "bad_gateway")
 	return http.StatusBadGateway
+}
+
+func formatMs(d time.Duration) string {
+	if d < 0 {
+		d = 0
+	}
+	return strconv.FormatFloat(float64(d.Microseconds())/1000.0, 'f', 3, 64)
 }
 
 func writeOpenAIError(w http.ResponseWriter, status int, msg, errType, code string) {
