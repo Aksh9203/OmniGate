@@ -6,4 +6,6 @@ scrape_configs:
   - job_name: "omnigate"
     metrics_path: /metrics
     static_configs:
-      - targets: ["host.docker.internal:8080"]
+      # Targets the Docker Compose omnigate service; replace with host.docker.internal:8080
+      # if running `go run ./cmd/omnigate` directly on your host outside Docker.
+      - targets: ["omnigate:8080"]

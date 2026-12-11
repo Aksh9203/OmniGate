@@ -1,0 +1,65 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  test:
+    name: Test & Bench (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.24"
+          cache: true
+
+      - name: Pure-Go zero-CGO build
+        shell: bash
+        run: |
+          CGO_ENABLED=0 go build -o /dev/null ./cmd/omnigate
+          CGO_ENABLED=0 go build -o /dev/null ./cmd/mock-upstream
+
+      - name: Vet
+        shell: bash
+        run: go vet ./...
+
+      - name: Unit & Integration Tests (Race Detector)
+        shell: bash
+        run: CGO_ENABLED=1 go test -race -count=1 ./...
+
+      - name: Provider & Router Micro-Benchmarks
+        shell: bash
+        run: go test -run=^$ -bench=. -benchmem ./internal/provider/... ./internal/router/...
+
+  docker:
+    name: Docker Build & Compose Validation
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Validate docker-compose.yml
+        run: docker compose config -q
+
+      - name: Build OmniGate image (<20MB distroless)
+        run: |
+          docker build --target omnigate -t omnigate:ci .
+          docker image ls omnigate:ci --format "{{.Repository}}:{{.Tag}} -> {{.Size}}"
+
+      - name: Build Mock Upstream image
+        run: |
+          docker build --target mock-upstream -t omnigate-mock-upstream:ci .
+          docker image ls omnigate-mock-upstream:ci --format "{{.Repository}}:{{.Tag}} -> {{.Size}}"

@@ -28,6 +28,52 @@ services:
       timeout: 5s
       retries: 10
 
+  mock-upstream-primary:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      target: mock-upstream
+    container_name: omnigate-mock-primary
+    command: ["-addr", ":9000", "-ttft_ms", "10", "-token_delay_ms", "2", "-tokens_per_response", "8"]
+    ports:
+      - "9000:9000"
+
+  mock-upstream-backup:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      target: mock-upstream
+    container_name: omnigate-mock-backup
+    command: ["-addr", ":9001", "-ttft_ms", "10", "-token_delay_ms", "2", "-tokens_per_response", "8"]
+    ports:
+      - "9001:9001"
+
+  omnigate:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      target: omnigate
+    container_name: omnigate-gateway
+    ports:
+      - "8080:8080"
+    environment:
+      REDIS_ADDR: "redis:6379"
+      POSTGRES_DSN: "postgres://${POSTGRES_USER:-omnigate}:${POSTGRES_PASSWORD:-omnigate}@postgres:5432/${POSTGRES_DB:-omnigate}?sslmode=disable"
+      OPENAI_BASE_URL: "${OPENAI_BASE_URL:-http://mock-upstream-primary:9000}"
+      ANTHROPIC_BASE_URL: "${ANTHROPIC_BASE_URL:-http://mock-upstream-backup:9001}"
+      BEDROCK_BASE_URL: "${BEDROCK_BASE_URL:-http://mock-upstream-backup:9001}"
+      OLLAMA_BASE_URL: "${OLLAMA_BASE_URL:-http://mock-upstream-backup:9001}"
+      EMBEDDER_TYPE: "${EMBEDDER_TYPE:-mock}"
+    depends_on:
+      redis:
+        condition: service_healthy
+      postgres:
+        condition: service_healthy
+      mock-upstream-primary:
+        condition: service_started
+      mock-upstream-backup:
+        condition: service_started
+
   prometheus:
     image: prom/prometheus:v2.54.1
     container_name: omnigate-prometheus
@@ -37,6 +83,8 @@ services:
       - "--web.enable-lifecycle"
     ports:
       - "9090:9090"
+    depends_on:
+      - omnigate
     volumes:
       - ./deploy/prometheus.yml:/etc/prometheus/prometheus.yml:ro
       - omnigate_promdata:/prometheus

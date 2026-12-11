@@ -1,0 +1,9 @@
+.git
+.github
+*.exe
+*.test
+*.out
+loadtest
+README.md
+AGENTS.md
+docker-compose.yml
