@@ -29,10 +29,70 @@ type Config struct {
 	Transport      TransportConfig           `yaml:"transport"`
 	CircuitBreaker CircuitBreakerConfig      `yaml:"circuit_breaker"`
 	Redis          RedisConfig               `yaml:"redis"`
+	Postgres       PostgresConfig            `yaml:"postgres"`
 	RateLimit      RateLimitConfig           `yaml:"rate_limit"`
+	Cache          CacheConfig               `yaml:"cache"`
 	Providers      map[string]ProviderConfig `yaml:"providers"`
 	Models         map[string]ModelRoute     `yaml:"models"`
 	Tenants        []TenantConfig            `yaml:"tenants"`
+}
+
+// PostgresConfig configures the PostgreSQL 16 + pgvector connection pool.
+type PostgresConfig struct {
+	DSN             string        `yaml:"dsn"`
+	MaxConns        int32         `yaml:"max_conns"`
+	MinConns        int32         `yaml:"min_conns"`
+	MaxConnLifetime time.Duration `yaml:"max_conn_lifetime"`
+	ConnectTimeout  time.Duration `yaml:"connect_timeout"`
+}
+
+// EmbedderConfig configures the vector embedder used for L2 semantic caching.
+type EmbedderConfig struct {
+	Type       string        `yaml:"type"` // "mock" | "openai" | "ollama"
+	BaseURL    string        `yaml:"base_url"`
+	APIKey     string        `yaml:"api_key"`
+	Model      string        `yaml:"model"`
+	Dimensions int           `yaml:"dimensions"`
+	Timeout    time.Duration `yaml:"timeout"`
+}
+
+// CacheConfig configures the tenant-isolated L1 (Redis exact) + L2 (pgvector HNSW) cache.
+type CacheConfig struct {
+	Enabled             bool           `yaml:"enabled"`
+	L1Enabled           *bool          `yaml:"l1_enabled"`
+	L1TTL               time.Duration  `yaml:"l1_ttl"`
+	L1KeyPrefix         string         `yaml:"l1_key_prefix"`
+	L2Enabled           *bool          `yaml:"l2_enabled"`
+	L2TTL               time.Duration  `yaml:"l2_ttl"`
+	SimilarityThreshold float64        `yaml:"similarity_threshold"`
+	MaxTemperature      *float64       `yaml:"max_temperature"`
+	WriteWorkers        int            `yaml:"write_workers"`
+	WriteQueueSize      int            `yaml:"write_queue_size"`
+	Embedder            EmbedderConfig `yaml:"embedder"`
+}
+
+// IsL1Enabled reports whether Redis L1 exact caching is enabled (default true when cache is enabled).
+func (c CacheConfig) IsL1Enabled() bool {
+	if c.L1Enabled == nil {
+		return true
+	}
+	return *c.L1Enabled
+}
+
+// IsL2Enabled reports whether pgvector L2 semantic caching is enabled (default true when cache is enabled).
+func (c CacheConfig) IsL2Enabled() bool {
+	if c.L2Enabled == nil {
+		return true
+	}
+	return *c.L2Enabled
+}
+
+// EffectiveMaxTemperature returns the max temperature eligible for caching (default 0.2).
+func (c CacheConfig) EffectiveMaxTemperature() float64 {
+	if c.MaxTemperature == nil {
+		return 0.2
+	}
+	return *c.MaxTemperature
 }
 
 // RedisConfig configures the Redis 7 connection used for atomic Lua rate limiting and L1 cache.
@@ -279,6 +339,59 @@ func (c *Config) applyDefaults() {
 		c.RateLimit.KeyTTL = 2 * time.Minute
 	}
 
+	if c.Postgres.MaxConns == 0 {
+		c.Postgres.MaxConns = 16
+	}
+	if c.Postgres.MinConns == 0 {
+		c.Postgres.MinConns = 2
+	}
+	if c.Postgres.MaxConnLifetime == 0 {
+		c.Postgres.MaxConnLifetime = 30 * time.Minute
+	}
+	if c.Postgres.ConnectTimeout == 0 {
+		c.Postgres.ConnectTimeout = 5 * time.Second
+	}
+
+	if c.Cache.L1Enabled == nil {
+		v := true
+		c.Cache.L1Enabled = &v
+	}
+	if c.Cache.L1TTL == 0 {
+		c.Cache.L1TTL = 15 * time.Minute
+	}
+	if c.Cache.L1KeyPrefix == "" {
+		c.Cache.L1KeyPrefix = "cache:l1"
+	}
+	if c.Cache.L2Enabled == nil {
+		v := true
+		c.Cache.L2Enabled = &v
+	}
+	if c.Cache.L2TTL == 0 {
+		c.Cache.L2TTL = 1 * time.Hour
+	}
+	if c.Cache.SimilarityThreshold == 0 {
+		c.Cache.SimilarityThreshold = 0.95
+	}
+	if c.Cache.MaxTemperature == nil {
+		v := 0.2
+		c.Cache.MaxTemperature = &v
+	}
+	if c.Cache.WriteWorkers == 0 {
+		c.Cache.WriteWorkers = 4
+	}
+	if c.Cache.WriteQueueSize == 0 {
+		c.Cache.WriteQueueSize = 256
+	}
+	if c.Cache.Embedder.Type == "" {
+		c.Cache.Embedder.Type = "mock"
+	}
+	if c.Cache.Embedder.Dimensions == 0 {
+		c.Cache.Embedder.Dimensions = 384
+	}
+	if c.Cache.Embedder.Timeout == 0 {
+		c.Cache.Embedder.Timeout = 5 * time.Second
+	}
+
 	for name, p := range c.Providers {
 		if p.Type == ProviderTypeAnthropic && p.AnthropicVersion == "" {
 			p.AnthropicVersion = "2023-06-01"
@@ -370,6 +483,33 @@ func (c *Config) Validate() error {
 	}
 	if c.RateLimit.Enabled && strings.TrimSpace(c.Redis.Addr) == "" {
 		errs = append(errs, errors.New("redis.addr must be set when rate_limit.enabled is true"))
+	}
+
+	if c.Cache.SimilarityThreshold <= 0 || c.Cache.SimilarityThreshold > 1 {
+		errs = append(errs, fmt.Errorf("cache.similarity_threshold must be in (0, 1], got %v", c.Cache.SimilarityThreshold))
+	}
+	if c.Cache.EffectiveMaxTemperature() < 0 || c.Cache.EffectiveMaxTemperature() > 2 {
+		errs = append(errs, fmt.Errorf("cache.max_temperature must be in [0, 2], got %v", c.Cache.EffectiveMaxTemperature()))
+	}
+	if c.Cache.L1TTL <= 0 {
+		errs = append(errs, fmt.Errorf("cache.l1_ttl must be > 0, got %s", c.Cache.L1TTL))
+	}
+	if c.Cache.L2TTL <= 0 {
+		errs = append(errs, fmt.Errorf("cache.l2_ttl must be > 0, got %s", c.Cache.L2TTL))
+	}
+	if c.Cache.WriteWorkers < 1 {
+		errs = append(errs, fmt.Errorf("cache.write_workers must be >= 1, got %d", c.Cache.WriteWorkers))
+	}
+	if c.Cache.WriteQueueSize < 1 {
+		errs = append(errs, fmt.Errorf("cache.write_queue_size must be >= 1, got %d", c.Cache.WriteQueueSize))
+	}
+	switch c.Cache.Embedder.Type {
+	case "mock", "openai", "ollama":
+	default:
+		errs = append(errs, fmt.Errorf("cache.embedder.type %q unsupported (expected mock, openai, or ollama)", c.Cache.Embedder.Type))
+	}
+	if c.Cache.Embedder.Dimensions < 1 {
+		errs = append(errs, fmt.Errorf("cache.embedder.dimensions must be >= 1, got %d", c.Cache.Embedder.Dimensions))
 	}
 
 	if len(c.Providers) == 0 {
