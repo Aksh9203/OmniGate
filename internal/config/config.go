@@ -26,15 +26,83 @@ const (
 // Config is the top-level OmniGate configuration loaded from YAML.
 type Config struct {
 	Server         ServerConfig              `yaml:"server"`
+	Security       SecurityConfig            `yaml:"security"`
 	Transport      TransportConfig           `yaml:"transport"`
 	CircuitBreaker CircuitBreakerConfig      `yaml:"circuit_breaker"`
 	Redis          RedisConfig               `yaml:"redis"`
 	Postgres       PostgresConfig            `yaml:"postgres"`
 	RateLimit      RateLimitConfig           `yaml:"rate_limit"`
 	Cache          CacheConfig               `yaml:"cache"`
+	Guardrails     GuardrailsConfig          `yaml:"guardrails"`
 	Providers      map[string]ProviderConfig `yaml:"providers"`
 	Models         map[string]ModelRoute     `yaml:"models"`
 	Tenants        []TenantConfig            `yaml:"tenants"`
+}
+
+// SecurityConfig controls gateway administrative authentication and hardening.
+type SecurityConfig struct {
+	AdminAPIKey string `yaml:"admin_api_key"`
+}
+
+// GuardrailsConfig configures runtime input/output safety, DLP, prompt injection, and budget guards.
+type GuardrailsConfig struct {
+	Enabled                bool                   `yaml:"enabled"`
+	PII                    PIIGuardrailConfig     `yaml:"pii"`
+	PromptInjection        InjectionGuardConfig   `yaml:"prompt_injection"`
+	Denylist               DenylistGuardConfig    `yaml:"denylist"`
+	Budget                 BudgetGuardConfig      `yaml:"budget"`
+	OutputStreamWindow     int                    `yaml:"output_stream_window_chars"`
+	MaxMessages            int                    `yaml:"max_messages"`
+	MaxPromptChars         int                    `yaml:"max_prompt_chars"`
+	MaxOutputTokens        int                    `yaml:"max_output_tokens"`
+}
+
+// PIIGuardrailConfig configures PII and secret DLP detection and redaction.
+type PIIGuardrailConfig struct {
+	Enabled      *bool  `yaml:"enabled"`
+	Action       string `yaml:"action"`        // "redact" | "block" | "audit"
+	SecretAction string `yaml:"secret_action"` // "block" | "redact" | "audit"
+	ScanOutput   *bool  `yaml:"scan_output"`
+}
+
+func (p PIIGuardrailConfig) IsEnabled() bool {
+	return p.Enabled == nil || *p.Enabled
+}
+
+func (p PIIGuardrailConfig) ShouldScanOutput() bool {
+	return p.ScanOutput == nil || *p.ScanOutput
+}
+
+// InjectionGuardConfig configures deterministic prompt-injection and Unicode smuggling detection.
+type InjectionGuardConfig struct {
+	Enabled   *bool   `yaml:"enabled"`
+	Action    string  `yaml:"action"` // "block" | "audit"
+	Threshold float64 `yaml:"threshold"`
+}
+
+func (i InjectionGuardConfig) IsEnabled() bool {
+	return i.Enabled == nil || *i.Enabled
+}
+
+// DenylistGuardConfig configures custom regex/topic blocking or redaction on inputs and outputs.
+type DenylistGuardConfig struct {
+	Action   string   `yaml:"action"` // "block" | "redact" | "audit"
+	Patterns []string `yaml:"patterns"`
+}
+
+// BudgetGuardConfig configures Redis-backed per-tenant daily USD spend caps.
+type BudgetGuardConfig struct {
+	Enabled              bool    `yaml:"enabled"`
+	KeyPrefix            string  `yaml:"key_prefix"`
+	SoftAlertRatio       float64 `yaml:"soft_alert_ratio"`
+	FailOpenOnRedisError *bool   `yaml:"fail_open_on_redis_error"`
+}
+
+func (b BudgetGuardConfig) FailOpen() bool {
+	if b.FailOpenOnRedisError == nil {
+		return true
+	}
+	return *b.FailOpenOnRedisError
 }
 
 // PostgresConfig configures the PostgreSQL 16 + pgvector connection pool.
@@ -184,15 +252,17 @@ type RouteTarget struct {
 	TTFTTimeout time.Duration `yaml:"ttft_timeout"`
 }
 
-// TenantConfig defines an API tenant and its rate-limit/tier policy.
+// TenantConfig defines an API tenant and its rate-limit, RBAC, and FinOps budget policy.
 type TenantConfig struct {
-	ID            string   `yaml:"id"`
-	Name          string   `yaml:"name"`
-	APIKey        string   `yaml:"api_key"`
-	Tier          string   `yaml:"tier"`
-	RPMLimit      int      `yaml:"rpm_limit"`
-	TPMLimit      int      `yaml:"tpm_limit"`
-	AllowedModels []string `yaml:"allowed_models"`
+	ID              string   `yaml:"id"`
+	Name            string   `yaml:"name"`
+	APIKey          string   `yaml:"api_key"`
+	Tier            string   `yaml:"tier"`
+	RPMLimit        int      `yaml:"rpm_limit"`
+	TPMLimit        int      `yaml:"tpm_limit"`
+	DailyBudgetUSD  float64  `yaml:"daily_budget_usd"`
+	MaxOutputTokens int      `yaml:"max_output_tokens"`
+	AllowedModels   []string `yaml:"allowed_models"`
 }
 
 var envVarPattern = regexp.MustCompile(`\$\{([A-Za-z_][A-Za-z0-9_]*)(?::-([^}]*))?\}`)
@@ -392,6 +462,56 @@ func (c *Config) applyDefaults() {
 		c.Cache.Embedder.Timeout = 5 * time.Second
 	}
 
+	if c.Guardrails.PII.Enabled == nil {
+		v := true
+		c.Guardrails.PII.Enabled = &v
+	}
+	if c.Guardrails.PII.Action == "" {
+		c.Guardrails.PII.Action = "redact"
+	}
+	if c.Guardrails.PII.SecretAction == "" {
+		c.Guardrails.PII.SecretAction = "block"
+	}
+	if c.Guardrails.PII.ScanOutput == nil {
+		v := true
+		c.Guardrails.PII.ScanOutput = &v
+	}
+	if c.Guardrails.PromptInjection.Enabled == nil {
+		v := true
+		c.Guardrails.PromptInjection.Enabled = &v
+	}
+	if c.Guardrails.PromptInjection.Action == "" {
+		c.Guardrails.PromptInjection.Action = "block"
+	}
+	if c.Guardrails.PromptInjection.Threshold == 0 {
+		c.Guardrails.PromptInjection.Threshold = 0.70
+	}
+	if c.Guardrails.Denylist.Action == "" {
+		c.Guardrails.Denylist.Action = "block"
+	}
+	if c.Guardrails.Budget.KeyPrefix == "" {
+		c.Guardrails.Budget.KeyPrefix = "budget"
+	}
+	if c.Guardrails.Budget.SoftAlertRatio == 0 {
+		c.Guardrails.Budget.SoftAlertRatio = 0.80
+	}
+	if c.Guardrails.Budget.FailOpenOnRedisError == nil {
+		v := true
+		c.Guardrails.Budget.FailOpenOnRedisError = &v
+	}
+	if c.Guardrails.OutputStreamWindow == 0 {
+		c.Guardrails.OutputStreamWindow = 128
+	}
+	if c.Guardrails.MaxMessages == 0 {
+		c.Guardrails.MaxMessages = 128
+	}
+	if c.Guardrails.MaxPromptChars == 0 {
+		c.Guardrails.MaxPromptChars = 100000
+	}
+	if c.Guardrails.MaxOutputTokens == 0 {
+		c.Guardrails.MaxOutputTokens = 8192
+	}
+
 	for name, p := range c.Providers {
 		if p.Type == ProviderTypeAnthropic && p.AnthropicVersion == "" {
 			p.AnthropicVersion = "2023-06-01"
@@ -512,6 +632,44 @@ func (c *Config) Validate() error {
 		errs = append(errs, fmt.Errorf("cache.embedder.dimensions must be >= 1, got %d", c.Cache.Embedder.Dimensions))
 	}
 
+	switch c.Guardrails.PII.Action {
+	case "redact", "block", "audit":
+	default:
+		errs = append(errs, fmt.Errorf("guardrails.pii.action %q unsupported", c.Guardrails.PII.Action))
+	}
+	switch c.Guardrails.PII.SecretAction {
+	case "redact", "block", "audit":
+	default:
+		errs = append(errs, fmt.Errorf("guardrails.pii.secret_action %q unsupported", c.Guardrails.PII.SecretAction))
+	}
+	switch c.Guardrails.PromptInjection.Action {
+	case "block", "audit":
+	default:
+		errs = append(errs, fmt.Errorf("guardrails.prompt_injection.action %q unsupported", c.Guardrails.PromptInjection.Action))
+	}
+	if c.Guardrails.PromptInjection.Threshold <= 0 || c.Guardrails.PromptInjection.Threshold > 1 {
+		errs = append(errs, fmt.Errorf("guardrails.prompt_injection.threshold must be in (0, 1], got %v", c.Guardrails.PromptInjection.Threshold))
+	}
+	switch c.Guardrails.Denylist.Action {
+	case "block", "redact", "audit":
+	default:
+		errs = append(errs, fmt.Errorf("guardrails.denylist.action %q unsupported", c.Guardrails.Denylist.Action))
+	}
+	for i, pat := range c.Guardrails.Denylist.Patterns {
+		if _, err := regexp.Compile(pat); err != nil {
+			errs = append(errs, fmt.Errorf("guardrails.denylist.patterns[%d] invalid regex %q: %w", i, pat, err))
+		}
+	}
+	if c.Guardrails.Budget.SoftAlertRatio <= 0 || c.Guardrails.Budget.SoftAlertRatio > 1 {
+		errs = append(errs, fmt.Errorf("guardrails.budget.soft_alert_ratio must be in (0, 1], got %v", c.Guardrails.Budget.SoftAlertRatio))
+	}
+	if c.Guardrails.OutputStreamWindow < 0 {
+		errs = append(errs, fmt.Errorf("guardrails.output_stream_window_chars must be >= 0, got %d", c.Guardrails.OutputStreamWindow))
+	}
+	if c.Guardrails.MaxMessages < 0 || c.Guardrails.MaxPromptChars < 0 || c.Guardrails.MaxOutputTokens < 0 {
+		errs = append(errs, errors.New("guardrails request limits must be >= 0"))
+	}
+
 	if len(c.Providers) == 0 {
 		errs = append(errs, errors.New("at least one provider must be configured"))
 	}
@@ -580,6 +738,12 @@ func (c *Config) Validate() error {
 		}
 		if t.RPMLimit < 0 || t.TPMLimit < 0 {
 			errs = append(errs, fmt.Errorf("tenant %q rate limits must be >= 0", t.ID))
+		}
+		if t.DailyBudgetUSD < 0 {
+			errs = append(errs, fmt.Errorf("tenant %q daily_budget_usd must be >= 0", t.ID))
+		}
+		if t.MaxOutputTokens < 0 {
+			errs = append(errs, fmt.Errorf("tenant %q max_output_tokens must be >= 0", t.ID))
 		}
 	}
 

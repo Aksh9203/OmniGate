@@ -25,6 +25,8 @@ type Metrics struct {
 	FailoversTotal       *prometheus.CounterVec
 	CircuitBreakerState  *prometheus.GaugeVec
 	RateLimitRejections  *prometheus.CounterVec
+	GuardrailTriggers    *prometheus.CounterVec
+	BudgetAlerts         *prometheus.CounterVec
 }
 
 // New constructs and registers all OmniGate Prometheus metric families.
@@ -83,6 +85,16 @@ func New() *Metrics {
 			Name: "omnigate_ratelimit_rejections_total",
 			Help: "Total HTTP 429 rate-limit rejections by tenant and limit type (rpm|tpm).",
 		}, []string{"tenant", "limit_type"}),
+
+		GuardrailTriggers: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "omnigate_guardrail_triggers_total",
+			Help: "Total runtime guardrail triggers by tenant, direction (input|output), rule, and action.",
+		}, []string{"tenant", "direction", "rule", "action"}),
+
+		BudgetAlerts: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "omnigate_budget_alerts_total",
+			Help: "Total daily USD budget soft alerts (80%) and hard rejections (100%) by tenant.",
+		}, []string{"tenant", "level"}),
 	}
 
 	reg.MustRegister(
@@ -95,6 +107,8 @@ func New() *Metrics {
 		m.FailoversTotal,
 		m.CircuitBreakerState,
 		m.RateLimitRejections,
+		m.GuardrailTriggers,
+		m.BudgetAlerts,
 	)
 
 	return m
@@ -260,4 +274,26 @@ func (m *Metrics) RecordRateLimitRejection(tenant, limitType string) {
 		limitType = "rpm"
 	}
 	m.RateLimitRejections.WithLabelValues(tenant, limitType).Inc()
+}
+
+// RecordGuardrailTrigger increments omnigate_guardrail_triggers_total.
+func (m *Metrics) RecordGuardrailTrigger(tenant, direction, rule, action string) {
+	if m == nil {
+		return
+	}
+	if tenant == "" {
+		tenant = "unknown"
+	}
+	m.GuardrailTriggers.WithLabelValues(tenant, direction, rule, action).Inc()
+}
+
+// RecordBudgetAlert increments omnigate_budget_alerts_total (level: "soft_80pct" | "hard_exceeded").
+func (m *Metrics) RecordBudgetAlert(tenant, level string) {
+	if m == nil {
+		return
+	}
+	if tenant == "" {
+		tenant = "unknown"
+	}
+	m.BudgetAlerts.WithLabelValues(tenant, level).Inc()
 }

@@ -35,9 +35,16 @@ jobs:
         shell: bash
         run: go vet ./...
 
-      - name: Unit & Integration Tests (Race Detector)
+      - name: Unit, Integration & AST Invariant Tests (Race Detector)
         shell: bash
         run: CGO_ENABLED=1 go test -race -count=1 ./...
+
+      - name: Security Vulnerability Scan (govulncheck)
+        if: matrix.os == 'ubuntu-latest'
+        shell: bash
+        run: |
+          go install golang.org/x/vuln/cmd/govulncheck@latest
+          govulncheck ./...
 
       - name: Provider & Router Micro-Benchmarks
         shell: bash
