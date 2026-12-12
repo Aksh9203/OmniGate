@@ -2,11 +2,13 @@ package gateway
 
 import (
 	"context"
+	"crypto/subtle"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -14,6 +16,7 @@ import (
 	"github.com/Aksh9203/omnigate/internal/cache"
 	"github.com/Aksh9203/omnigate/internal/config"
 	"github.com/Aksh9203/omnigate/internal/finops"
+	"github.com/Aksh9203/omnigate/internal/guardrails"
 	"github.com/Aksh9203/omnigate/internal/metrics"
 	"github.com/Aksh9203/omnigate/internal/openai"
 	"github.com/Aksh9203/omnigate/internal/provider"
@@ -23,7 +26,7 @@ import (
 
 const maxRequestBodyBytes = 10 << 20 // 10 MiB
 
-// Option configures optional Gateway subsystems (rate limiter, cache, telemetry, FinOps).
+// Option configures optional Gateway subsystems (rate limiter, cache, guardrails, telemetry, FinOps).
 type Option func(*Gateway)
 
 // WithRateLimiter attaches an atomic Redis Lua dual-bucket rate limiter to the Gateway.
@@ -37,6 +40,20 @@ func WithRateLimiter(l *ratelimit.Limiter) Option {
 func WithCache(m *cache.Manager) Option {
 	return func(g *Gateway) {
 		g.cache = m
+	}
+}
+
+// WithGuardrails attaches the input/output DLP, prompt injection, and SSE output guardrail engine.
+func WithGuardrails(e *guardrails.Engine) Option {
+	return func(g *Gateway) {
+		g.guardrails = e
+	}
+}
+
+// WithBudgetGuard attaches the Redis-backed daily USD spend cap enforcer.
+func WithBudgetGuard(b *guardrails.BudgetGuard) Option {
+	return func(g *Gateway) {
+		g.budget = b
 	}
 }
 
@@ -59,15 +76,17 @@ func WithFinOps(ledger *finops.LedgerWorker, pricing *finops.PricingRegistry) Op
 
 // Gateway is the core OmniGate HTTP reverse-proxy handler.
 type Gateway struct {
-	cfg       *config.Config
-	transport *http.Transport
-	router    *router.Router
-	limiter   *ratelimit.Limiter
-	cache     *cache.Manager
-	metrics   *metrics.Metrics
-	ledger    *finops.LedgerWorker
-	pricing   *finops.PricingRegistry
-	tenants   map[string]config.TenantConfig
+	cfg        *config.Config
+	transport  *http.Transport
+	router     *router.Router
+	limiter    *ratelimit.Limiter
+	cache      *cache.Manager
+	guardrails *guardrails.Engine
+	budget     *guardrails.BudgetGuard
+	metrics    *metrics.Metrics
+	ledger     *finops.LedgerWorker
+	pricing    *finops.PricingRegistry
+	tenantList []config.TenantConfig
 }
 
 // New constructs a Gateway with its shared tuned *http.Transport, provider adapters,
@@ -108,17 +127,15 @@ func NewWithRouter(cfg *config.Config, transport *http.Transport, rtr *router.Ro
 		return nil, errors.New("nil router")
 	}
 
-	tenants := make(map[string]config.TenantConfig, len(cfg.Tenants))
-	for _, t := range cfg.Tenants {
-		tenants[t.APIKey] = t
-	}
+	tenants := make([]config.TenantConfig, len(cfg.Tenants))
+	copy(tenants, cfg.Tenants)
 
 	gw := &Gateway{
-		cfg:       cfg,
-		transport: transport,
-		router:    rtr,
-		pricing:   finops.DefaultPricingRegistry(),
-		tenants:   tenants,
+		cfg:        cfg,
+		transport:  transport,
+		router:     rtr,
+		pricing:    finops.DefaultPricingRegistry(),
+		tenantList: tenants,
 	}
 	for _, opt := range opts {
 		if opt != nil {
@@ -183,9 +200,9 @@ func (g *Gateway) Router() *router.Router {
 func (g *Gateway) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", g.handleHealthz)
-	mux.HandleFunc("GET /admin/circuits", g.handleCircuits)
-	mux.HandleFunc("GET /admin/circuit-breakers", g.handleCircuits)
-	mux.HandleFunc("GET /admin/finops/summary", g.handleFinOpsSummary)
+	mux.HandleFunc("GET /admin/circuits", g.requireAdmin(g.handleCircuits))
+	mux.HandleFunc("GET /admin/circuit-breakers", g.requireAdmin(g.handleCircuits))
+	mux.HandleFunc("GET /admin/finops/summary", g.requireAdmin(g.handleFinOpsSummary))
 	if g.metrics != nil {
 		mux.HandleFunc("GET /metrics", g.handleMetrics)
 	}
@@ -196,6 +213,22 @@ func (g *Gateway) Handler() http.Handler {
 	}
 	mux.Handle("POST /v1/chat/completions", chatHandler)
 	return mux
+}
+
+func (g *Gateway) requireAdmin(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		adminKey := strings.TrimSpace(g.cfg.Security.AdminAPIKey)
+		if adminKey == "" {
+			next(w, r)
+			return
+		}
+		provided := extractAdminKey(r)
+		if !constantTimeEqual(provided, adminKey) {
+			writeOpenAIError(w, http.StatusUnauthorized, "invalid or missing admin API key", "authentication_error", "invalid_admin_key")
+			return
+		}
+		next(w, r)
+	}
 }
 
 func (g *Gateway) handleHealthz(w http.ResponseWriter, _ *http.Request) {
@@ -242,16 +275,31 @@ func (g *Gateway) handleMetrics(w http.ResponseWriter, r *http.Request) {
 	g.metrics.Handler().ServeHTTP(w, r)
 }
 
+// authenticate validates tenant API keys using constant-time byte comparisons to avoid timing leaks.
 func (g *Gateway) authenticate(r *http.Request) (config.TenantConfig, bool) {
-	if len(g.tenants) == 0 {
+	if len(g.tenantList) == 0 {
 		return config.TenantConfig{ID: "default", Tier: "pro"}, true
 	}
 	key := extractAPIKey(r)
 	if key == "" {
 		return config.TenantConfig{}, false
 	}
-	t, ok := g.tenants[key]
-	return t, ok
+	var matched config.TenantConfig
+	found := false
+	for _, t := range g.tenantList {
+		if constantTimeEqual(key, t.APIKey) {
+			matched = t
+			found = true
+		}
+	}
+	return matched, found
+}
+
+func constantTimeEqual(a, b string) bool {
+	if len(a) == 0 || len(a) != len(b) {
+		return false
+	}
+	return subtle.ConstantTimeCompare([]byte(a), []byte(b)) == 1
 }
 
 func extractAPIKey(r *http.Request) string {
@@ -263,6 +311,13 @@ func extractAPIKey(r *http.Request) string {
 		return apiKey
 	}
 	return ""
+}
+
+func extractAdminKey(r *http.Request) string {
+	if k := strings.TrimSpace(r.Header.Get("X-Admin-Key")); k != "" {
+		return k
+	}
+	return extractAPIKey(r)
 }
 
 func extractFeature(r *http.Request) string {
@@ -300,10 +355,68 @@ func (g *Gateway) handleChatCompletions(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
-	// Two-Tier Cache Lookup BEFORE hitting upstream providers.
+	// Tenant Model RBAC check (enforces TenantConfig.AllowedModels).
+	if len(tenant.AllowedModels) > 0 && !slices.Contains(tenant.AllowedModels, req.Model) {
+		g.reconcileTokens(r.Context(), 0)
+		g.recordErrorTelemetry(tenant.ID, feature, req.Model, cache.StatusBypass, http.StatusForbidden, time.Since(reqStart))
+		writeOpenAIError(w, http.StatusForbidden,
+			fmt.Sprintf("tenant %q is not authorized to use model alias %q", tenant.ID, req.Model),
+			"permission_error", "model_not_allowed")
+		return
+	}
+
+	// Hard FinOps Daily USD Budget Cap Guard.
+	if g.budget != nil && tenant.DailyBudgetUSD > 0 {
+		bDec, err := g.budget.Check(r.Context(), tenant)
+		if err != nil {
+			g.reconcileTokens(r.Context(), 0)
+			g.recordErrorTelemetry(tenant.ID, feature, req.Model, cache.StatusBypass, http.StatusServiceUnavailable, time.Since(reqStart))
+			writeOpenAIError(w, http.StatusServiceUnavailable, "budget backend unavailable", "server_error", "budget_unavailable")
+			return
+		}
+		if !bDec.FailedOpen {
+			w.Header().Set("X-OmniGate-Budget-Remaining-USD", strconv.FormatFloat(bDec.RemainingUSD, 'f', 6, 64))
+		}
+		if !bDec.Allowed {
+			g.reconcileTokens(r.Context(), 0)
+			if g.metrics != nil {
+				g.metrics.RecordBudgetAlert(tenant.ID, "hard_exceeded")
+			}
+			g.recordErrorTelemetry(tenant.ID, feature, req.Model, cache.StatusBypass, http.StatusPaymentRequired, time.Since(reqStart))
+			writeOpenAIError(w, http.StatusPaymentRequired,
+				fmt.Sprintf("tenant %q exceeded daily USD budget ($%.2f)", tenant.ID, bDec.LimitUSD),
+				"budget_error", "budget_exceeded")
+			return
+		}
+		if bDec.SoftAlert && g.metrics != nil {
+			g.metrics.RecordBudgetAlert(tenant.ID, "soft_80pct")
+		}
+	}
+
+	// Runtime Input Guardrails (request bounds, prompt injection, PII/Secret DLP, denylist).
+	effectiveReq := &req
+	var inGuard guardrails.EvalResult
+	if g.guardrails != nil {
+		effectiveReq, inGuard = g.guardrails.EvaluateInput(r.Context(), &req, tenant.MaxOutputTokens)
+		g.recordGuardrailFindings(tenant.ID, inGuard)
+		if inGuard.Blocked {
+			g.reconcileTokens(r.Context(), 0)
+			w.Header().Set("X-OmniGate-Guardrail", "BLOCKED")
+			g.recordErrorTelemetry(tenant.ID, feature, req.Model, cache.StatusBypass, http.StatusBadRequest, time.Since(reqStart))
+			writeOpenAIError(w, http.StatusBadRequest, inGuard.BlockReason, "guardrail_error", "guardrail_blocked")
+			return
+		}
+		if inGuard.Redacted {
+			w.Header().Set("X-OmniGate-Guardrail", "REDACTED")
+		}
+	}
+
+	// Two-Tier Cache Lookup BEFORE hitting upstream providers (bypassed if input guardrails tainted the request).
 	cacheRes := cache.LookupResult{Status: cache.StatusMiss}
-	if g.cache != nil {
-		cacheRes = g.cache.Lookup(r.Context(), tenant.ID, &req, r.Header)
+	if inGuard.CacheTainted {
+		cacheRes = cache.LookupResult{Status: cache.StatusBypass}
+	} else if g.cache != nil {
+		cacheRes = g.cache.Lookup(r.Context(), tenant.ID, effectiveReq, r.Header)
 		if (cacheRes.Status == cache.StatusHitL1 || cacheRes.Status == cache.StatusHitL2) && cacheRes.Response != nil {
 			// Cache hits spend 0 upstream LLM tokens -> refund reserved TPM quota.
 			g.reconcileTokens(r.Context(), 0)
@@ -313,10 +426,10 @@ func (g *Gateway) handleChatCompletions(w http.ResponseWriter, r *http.Request) 
 				inTok = cacheRes.Response.Usage.PromptTokens
 				outTok = cacheRes.Response.Usage.CompletionTokens
 			}
-			savedProvider, savedModel := g.primaryTargetForPricing(req.Model, cacheRes.Response.Model)
+			savedProvider, savedModel := g.primaryTargetForPricing(effectiveReq.Model, cacheRes.Response.Model)
 			savedUSD := g.pricing.CacheSavedUSD(savedProvider, savedModel, inTok, outTok)
 
-			if req.Stream {
+			if effectiveReq.Stream {
 				flusher, ok := w.(http.Flusher)
 				if !ok {
 					writeOpenAIError(w, http.StatusInternalServerError, "streaming unsupported by server response writer", "server_error", "streaming_unsupported")
@@ -340,16 +453,16 @@ func (g *Gateway) handleChatCompletions(w http.ResponseWriter, r *http.Request) 
 			}
 
 			totalLat := time.Since(reqStart)
-			g.recordCacheHitTelemetry(tenant.ID, feature, req.Model, savedModel, cacheRes.Status, inTok, outTok, savedUSD, totalLat)
+			g.recordCacheHitTelemetry(tenant.ID, feature, effectiveReq.Model, savedModel, cacheRes.Status, inTok, outTok, savedUSD, totalLat)
 			return
 		}
 	}
 
-	if req.Stream {
-		g.handleStreamingCompletion(w, r, tenant, feature, &req, cacheRes, reqStart)
+	if effectiveReq.Stream {
+		g.handleStreamingCompletion(w, r, tenant, feature, effectiveReq, cacheRes, reqStart)
 		return
 	}
-	g.handleNonStreamingCompletion(w, r, tenant, feature, &req, cacheRes, reqStart)
+	g.handleNonStreamingCompletion(w, r, tenant, feature, effectiveReq, cacheRes, reqStart)
 }
 
 func (g *Gateway) handleNonStreamingCompletion(
@@ -369,13 +482,27 @@ func (g *Gateway) handleNonStreamingCompletion(
 		return
 	}
 
+	// Runtime Output Guardrails (non-streaming).
+	outTainted := false
+	if g.guardrails != nil && g.guardrails.ShouldScanOutput() {
+		var outGuard guardrails.EvalResult
+		res.Response, outGuard = g.guardrails.EvaluateOutputResponse(r.Context(), res.Response)
+		g.recordGuardrailFindings(tenant.ID, outGuard)
+		outTainted = outGuard.CacheTainted
+		if outGuard.Blocked {
+			w.Header().Set("X-OmniGate-Guardrail", "BLOCKED")
+		} else if outGuard.Redacted {
+			w.Header().Set("X-OmniGate-Guardrail", "REDACTED")
+		}
+	}
+
 	var inTok, outTok int
 	if res.Response != nil && res.Response.Usage != nil {
 		inTok = res.Response.Usage.PromptTokens
 		outTok = res.Response.Usage.CompletionTokens
 		g.reconcileTokens(r.Context(), res.Response.Usage.TotalTokens)
 	}
-	if g.cache != nil && cacheRes.Key.Eligible {
+	if g.cache != nil && cacheRes.Key.Eligible && !outTainted {
 		g.cache.StoreAsync(cacheRes.Key, res.Response)
 	}
 
@@ -393,7 +520,7 @@ func (g *Gateway) handleNonStreamingCompletion(
 	totalLat := time.Since(reqStart)
 	overhead := totalLat - res.UpstreamDuration
 	g.recordSuccessTelemetry(
-		tenant.ID, feature, req.Model, res.Provider, res.Model,
+		tenant, feature, req.Model, res.Provider, res.Model,
 		cacheRes.Status, res.FailoverCount, res.Failovers,
 		inTok, outTok, res.TTFT, overhead, totalLat,
 	)
@@ -425,6 +552,11 @@ func (g *Gateway) handleStreamingCompletion(
 		return
 	}
 
+	var streamFilter *guardrails.StreamFilter
+	if g.guardrails != nil && g.guardrails.ShouldScanOutput() {
+		streamFilter = g.guardrails.NewStreamFilter()
+	}
+
 	upstreamWait := res.UpstreamDuration
 	defer func() {
 		var inTok, outTok int
@@ -435,10 +567,14 @@ func (g *Gateway) handleStreamingCompletion(
 		}
 		_ = res.Stream.Close()
 
+		if streamFilter != nil {
+			g.recordGuardrailFindings(tenant.ID, streamFilter.Result())
+		}
+
 		totalLat := time.Since(reqStart)
 		overhead := totalLat - upstreamWait
 		g.recordSuccessTelemetry(
-			tenant.ID, feature, req.Model, res.Provider, res.Model,
+			tenant, feature, req.Model, res.Provider, res.Model,
 			cacheRes.Status, res.FailoverCount, res.Failovers,
 			inTok, outTok, res.TTFT, overhead, totalLat,
 		)
@@ -471,6 +607,41 @@ func (g *Gateway) handleStreamingCompletion(
 		accContent   strings.Builder
 	)
 
+	writeSSEChunk := func(ch *openai.ChatCompletionChunk) bool {
+		payload, err := json.Marshal(ch)
+		if err != nil {
+			return false
+		}
+		if _, err := fmt.Fprintf(w, "data: %s\n\n", payload); err != nil {
+			return false
+		}
+		flusher.Flush()
+		return true
+	}
+
+	writeContentFilterStop := func() {
+		model := accModel
+		if model == "" {
+			model = res.Model
+		}
+		stopChunk := &openai.ChatCompletionChunk{
+			ID:      accID,
+			Object:  "chat.completion.chunk",
+			Created: accCreated,
+			Model:   model,
+			Choices: []openai.ChunkChoice{
+				{
+					Index:        0,
+					Delta:        openai.Delta{},
+					FinishReason: openai.StringPtr("content_filter"),
+				},
+			},
+		}
+		_ = writeSSEChunk(stopChunk)
+		_, _ = fmt.Fprint(w, "data: [DONE]\n\n")
+		flusher.Flush()
+	}
+
 	for {
 		if ctx.Err() != nil {
 			return
@@ -481,10 +652,37 @@ func (g *Gateway) handleStreamingCompletion(
 		upstreamWait += time.Since(recvStart)
 		if err != nil {
 			if errors.Is(err, io.EOF) {
+				if streamFilter != nil {
+					tail, blocked := streamFilter.Flush(ctx)
+					if blocked {
+						writeContentFilterStop()
+						return
+					}
+					if tail != "" {
+						t := tail
+						tailChunk := &openai.ChatCompletionChunk{
+							ID:      accID,
+							Object:  "chat.completion.chunk",
+							Created: accCreated,
+							Model:   accModel,
+							Choices: []openai.ChunkChoice{
+								{Index: 0, Delta: openai.Delta{Content: &t}},
+							},
+						}
+						if !writeSSEChunk(tailChunk) {
+							return
+						}
+						if shouldAccumulate {
+							accContent.WriteString(tail)
+						}
+					}
+				}
+
 				_, _ = fmt.Fprint(w, "data: [DONE]\n\n")
 				flusher.Flush()
 
-				if shouldAccumulate && !accToolCalls && accContent.Len() > 0 {
+				outTainted := streamFilter != nil && streamFilter.Result().CacheTainted
+				if shouldAccumulate && !outTainted && !accToolCalls && accContent.Len() > 0 {
 					if accModel == "" {
 						accModel = res.Model
 					}
@@ -521,16 +719,74 @@ func (g *Gateway) handleStreamingCompletion(
 			return
 		}
 
-		if shouldAccumulate {
-			if accID == "" && chunk.ID != "" {
-				accID = chunk.ID
+		if accID == "" && chunk.ID != "" {
+			accID = chunk.ID
+		}
+		if accModel == "" && chunk.Model != "" {
+			accModel = chunk.Model
+		}
+		if accCreated == 0 && chunk.Created != 0 {
+			accCreated = chunk.Created
+		}
+
+		// Sliding-window SSE output guardrail scanning before flushing downstream.
+		if streamFilter != nil && len(chunk.Choices) > 0 {
+			ch := &chunk.Choices[0]
+			if len(ch.Delta.ToolCalls) > 0 {
+				accToolCalls = true
 			}
-			if accModel == "" && chunk.Model != "" {
-				accModel = chunk.Model
+			if ch.FinishReason != nil && *ch.FinishReason != "" {
+				// Flush lookahead tail before emitting the finish_reason chunk.
+				tail, blocked := streamFilter.Flush(ctx)
+				if blocked {
+					writeContentFilterStop()
+					return
+				}
+				if tail != "" {
+					t := tail
+					tailChunk := &openai.ChatCompletionChunk{
+						ID:      accID,
+						Object:  "chat.completion.chunk",
+						Created: accCreated,
+						Model:   accModel,
+						Choices: []openai.ChunkChoice{
+							{Index: 0, Delta: openai.Delta{Content: &t}},
+						},
+					}
+					if !writeSSEChunk(tailChunk) {
+						return
+					}
+					if shouldAccumulate {
+						accContent.WriteString(tail)
+					}
+				}
+				accFinish = *ch.FinishReason
+				if accFinish == "tool_calls" || accFinish == "function_call" || accFinish == "content_filter" {
+					accToolCalls = true
+				}
+				if !writeSSEChunk(chunk) {
+					return
+				}
+				continue
 			}
-			if accCreated == 0 && chunk.Created != 0 {
-				accCreated = chunk.Created
+
+			if ch.Delta.Content != nil && *ch.Delta.Content != "" {
+				emit, blocked := streamFilter.Push(ctx, *ch.Delta.Content)
+				if blocked {
+					writeContentFilterStop()
+					return
+				}
+				if emit == "" {
+					// Still inside lookahead window; wait for more tokens or EOF.
+					continue
+				}
+				e := emit
+				ch.Delta.Content = &e
+				if shouldAccumulate {
+					accContent.WriteString(emit)
+				}
 			}
+		} else if shouldAccumulate {
 			for _, ch := range chunk.Choices {
 				if len(ch.Delta.ToolCalls) > 0 {
 					accToolCalls = true
@@ -547,14 +803,18 @@ func (g *Gateway) handleStreamingCompletion(
 			}
 		}
 
-		payload, err := json.Marshal(chunk)
-		if err != nil {
+		if !writeSSEChunk(chunk) {
 			return
 		}
-		if _, err := fmt.Fprintf(w, "data: %s\n\n", payload); err != nil {
-			return
-		}
-		flusher.Flush()
+	}
+}
+
+func (g *Gateway) recordGuardrailFindings(tenantID string, res guardrails.EvalResult) {
+	if g.metrics == nil || len(res.Findings) == 0 {
+		return
+	}
+	for _, f := range res.Findings {
+		g.metrics.RecordGuardrailTrigger(tenantID, string(f.Direction), f.Rule, string(f.Action))
 	}
 }
 
@@ -602,7 +862,8 @@ func (g *Gateway) recordCacheHitTelemetry(
 }
 
 func (g *Gateway) recordSuccessTelemetry(
-	tenantID, feature, modelAlias, provName, actualModel, cacheStatus string,
+	tenant config.TenantConfig,
+	feature, modelAlias, provName, actualModel, cacheStatus string,
 	failoverCount int,
 	failovers []router.FailoverEvent,
 	inputTokens, outputTokens int,
@@ -610,12 +871,18 @@ func (g *Gateway) recordSuccessTelemetry(
 ) {
 	costUSD := g.pricing.CostUSD(provName, actualModel, inputTokens, outputTokens)
 
+	if g.budget != nil && tenant.DailyBudgetUSD > 0 && costUSD > 0 {
+		bCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		_, _ = g.budget.RecordSpend(bCtx, tenant, costUSD)
+		cancel()
+	}
+
 	if g.metrics != nil {
-		g.metrics.RecordRequest(tenantID, feature, provName, modelAlias, http.StatusOK, cacheStatus)
+		g.metrics.RecordRequest(tenant.ID, feature, provName, modelAlias, http.StatusOK, cacheStatus)
 		g.metrics.ObserveProxyOverhead(overhead)
 		g.metrics.ObserveTTFT(provName, actualModel, ttft)
-		g.metrics.RecordTokens(tenantID, feature, provName, inputTokens, outputTokens)
-		g.metrics.RecordCostUSD(tenantID, feature, provName, costUSD)
+		g.metrics.RecordTokens(tenant.ID, feature, provName, inputTokens, outputTokens)
+		g.metrics.RecordCostUSD(tenant.ID, feature, provName, costUSD)
 		for _, f := range failovers {
 			g.metrics.RecordFailover(f.FromProvider, f.ToProvider, f.Reason)
 		}
@@ -624,7 +891,7 @@ func (g *Gateway) recordSuccessTelemetry(
 	if g.ledger != nil {
 		g.ledger.Record(finops.UsageEvent{
 			Timestamp:      time.Now().UTC(),
-			TenantID:       tenantID,
+			TenantID:       tenant.ID,
 			Feature:        feature,
 			ModelAlias:     modelAlias,
 			Provider:       provName,

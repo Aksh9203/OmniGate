@@ -7,6 +7,10 @@ server:
   idle_timeout: 120s
   shutdown_timeout: 15s
 
+security:
+  # When set, /admin/* endpoints require Authorization: Bearer <key> or X-Admin-Key.
+  admin_api_key: "${OMNIGATE_ADMIN_API_KEY:-}"
+
 transport:
   max_idle_conns: 512
   max_idle_conns_per_host: 128
@@ -67,6 +71,30 @@ cache:
     model: "${EMBEDDER_MODEL:-text-embedding-3-small}"
     dimensions: 384
     timeout: 5s
+
+guardrails:
+  enabled: true
+  output_stream_window_chars: 128
+  max_messages: 128
+  max_prompt_chars: 100000
+  max_output_tokens: 8192
+  pii:
+    enabled: true
+    action: "redact"
+    secret_action: "block"
+    scan_output: true
+  prompt_injection:
+    enabled: true
+    action: "block"
+    threshold: 0.70
+  denylist:
+    action: "block"
+    patterns: []
+  budget:
+    enabled: true
+    key_prefix: "budget"
+    soft_alert_ratio: 0.80
+    fail_open_on_redis_error: true
 
 providers:
   openai-primary:
@@ -141,15 +169,22 @@ tenants:
     tier: "pro"
     rpm_limit: 600
     tpm_limit: 200000
+    daily_budget_usd: 50.00
+    max_output_tokens: 4096
   - id: "tenant-free"
     name: "Free Tier Demo"
     api_key: "${TENANT_FREE_KEY:-tenant-free-key}"
     tier: "free"
     rpm_limit: 60
     tpm_limit: 20000
+    daily_budget_usd: 2.00
+    max_output_tokens: 1024
+    allowed_models: ["smart-fast", "local-fast"]
   - id: "tenant-enterprise"
     name: "Enterprise Corp"
     api_key: "${TENANT_ENTERPRISE_KEY:-tenant-enterprise-key}"
     tier: "enterprise"
     rpm_limit: 3000
     tpm_limit: 2000000
+    daily_budget_usd: 500.00
+    max_output_tokens: 8192

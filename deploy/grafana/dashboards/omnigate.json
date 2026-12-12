@@ -238,6 +238,46 @@
         },
         "overrides": []
       }
+    },
+    {
+      "id": 11,
+      "type": "timeseries",
+      "title": "Guardrail Triggers / min (by Rule & Action)",
+      "gridPos": { "h": 7, "w": 12, "x": 0, "y": 31 },
+      "datasource": { "type": "prometheus", "uid": "omnigate-prometheus" },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (direction, rule, action) (rate(omnigate_guardrail_triggers_total[5m]) * 60)",
+          "legendFormat": "{{direction}} / {{rule}} ({{action}})"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short"
+        },
+        "overrides": []
+      }
+    },
+    {
+      "id": 12,
+      "type": "timeseries",
+      "title": "Daily Budget Alerts & Hard Stops (by Tenant)",
+      "gridPos": { "h": 7, "w": 12, "x": 12, "y": 31 },
+      "datasource": { "type": "prometheus", "uid": "omnigate-prometheus" },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (tenant, level) (increase(omnigate_budget_alerts_total[1h]))",
+          "legendFormat": "{{tenant}} ({{level}})"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short"
+        },
+        "overrides": []
+      }
     }
   ]
 }

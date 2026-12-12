@@ -18,6 +18,7 @@ import (
 	"github.com/Aksh9203/omnigate/internal/config"
 	"github.com/Aksh9203/omnigate/internal/finops"
 	"github.com/Aksh9203/omnigate/internal/gateway"
+	"github.com/Aksh9203/omnigate/internal/guardrails"
 	"github.com/Aksh9203/omnigate/internal/metrics"
 	"github.com/Aksh9203/omnigate/internal/provider"
 	"github.com/Aksh9203/omnigate/internal/ratelimit"
@@ -67,9 +68,9 @@ func main() {
 	promMetrics := metrics.New()
 	opts = append(opts, gateway.WithMetrics(promMetrics))
 
-	// Shared Redis client for atomic Lua rate limiting and L1 exact caching.
+	// Shared Redis client for atomic Lua rate limiting, L1 exact caching, and daily USD budgets.
 	var rdb *redis.Client
-	needRedis := cfg.RateLimit.Enabled || (cfg.Cache.Enabled && cfg.Cache.IsL1Enabled())
+	needRedis := cfg.RateLimit.Enabled || (cfg.Cache.Enabled && cfg.Cache.IsL1Enabled()) || (cfg.Guardrails.Enabled && cfg.Guardrails.Budget.Enabled)
 	if needRedis && cfg.Redis.Addr != "" {
 		rdb = redis.NewClient(&redis.Options{
 			Addr:         cfg.Redis.Addr,
@@ -129,6 +130,21 @@ func main() {
 	if cfg.RateLimit.Enabled {
 		limiter := ratelimit.NewLimiter(rdb, cfg.RateLimit, ratelimit.RealClock{})
 		opts = append(opts, gateway.WithRateLimiter(limiter))
+	}
+
+	// Runtime Guardrails (DLP, prompt injection, denylist, SSE output filter & daily USD budgets).
+	if cfg.Guardrails.Enabled {
+		guardEngine, err := guardrails.NewEngine(cfg.Guardrails)
+		if err != nil {
+			transport.CloseIdleConnections()
+			log.Fatalf("initialize guardrails engine: %v", err)
+		}
+		opts = append(opts, gateway.WithGuardrails(guardEngine))
+
+		if cfg.Guardrails.Budget.Enabled {
+			budgetGuard := guardrails.NewBudgetGuard(rdb, cfg.Guardrails.Budget)
+			opts = append(opts, gateway.WithBudgetGuard(budgetGuard))
+		}
 	}
 
 	// Two-tier response cache: Redis L1 exact + PostgreSQL pgvector HNSW L2 semantic cache.
