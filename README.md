@@ -4,6 +4,8 @@
 
 OmniGate is a high-throughput, zero-CGO OpenAI-compatible reverse-proxy gateway built on Go's `net/http`. Point any existing OpenAI SDK client at `http://localhost:8080/v1` and route virtual model aliases (e.g. `smart-fast`) seamlessly across **OpenAI**, **Anthropic**, **AWS Bedrock**, and **Ollama**—with `$0`-spend local chaos testing via its built-in mock upstream server.
 
+> **Full Product & Technical Reference Manual:** See [docs/OMNIGATE_PRODUCT_DOCUMENTATION.md](docs/OMNIGATE_PRODUCT_DOCUMENTATION.md) for the complete architecture specification, wire-protocol translation tables, API & header contract, configuration schema, security invariants, benchmarks, and production operations runbooks.
+
 ---
 
 ## Architecture
