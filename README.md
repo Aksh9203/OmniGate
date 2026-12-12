@@ -1,6 +1,6 @@
 # OmniGate
 
-> **Production LLM infrastructure in pure Go: SSE protocol translation, atomic distributed RPM/TPM rate limiting, tenant-isolated `pgvector` HNSW semantic caching, TTFT-aware circuit-breaking failover, and async FinOps telemetry.**
+> **Production LLM infrastructure in pure Go: SSE protocol translation, strict input/output guardrails & DLP, atomic distributed RPM/TPM rate limiting, daily USD budget caps, tenant-isolated `pgvector` HNSW semantic caching, TTFT-aware circuit-breaking failover, and async FinOps telemetry.**
 
 OmniGate is a high-throughput, zero-CGO OpenAI-compatible reverse-proxy gateway built on Go's `net/http`. Point any existing OpenAI SDK client at `http://localhost:8080/v1` and route virtual model aliases (e.g. `smart-fast`) seamlessly across **OpenAI**, **Anthropic**, **AWS Bedrock**, and **Ollama**—with `$0`-spend local chaos testing via its built-in mock upstream server.
 
@@ -12,23 +12,27 @@ OmniGate is a high-throughput, zero-CGO OpenAI-compatible reverse-proxy gateway 
 
 ```mermaid
 flowchart TD
-    Client["Client Apps (OpenAI SDK / curl / k6)"] -->|"POST /v1/chat/completions (JSON or SSE)"| Auth["1. Tenant Auth & Feature Tagging"]
-    Auth --> RL["2. Atomic Redis Lua Dual-Bucket (RPM + TPM)"]
-    RL -->|"429 + Retry-After"| Client
-    RL --> L1["3a. L1 Exact Cache (Redis SHA-256)"]
+    Client["Client Apps (OpenAI SDK / curl / k6)"] -->|"POST /v1/chat/completions (JSON or SSE)"| Auth["1. Constant-Time Auth, Model RBAC & Feature Tagging"]
+    Auth -->|"403 model_not_allowed"| Client
+    Auth --> RL["2. Atomic Redis Lua Dual-Bucket (RPM + TPM) & Daily USD Budget"]
+    RL -->|"429 / 402"| Client
+    RL --> GuardIn["3. Input Guardrails (Prompt Injection, Luhn PII/Secret DLP, Bounds)"]
+    GuardIn -->|"400 guardrail_blocked"| Client
+    GuardIn --> L1["4a. L1 Exact Cache (Redis SHA-256)"]
     L1 -->|"HIT-L1 (<1ms, JSON or SSE Replay)"| Client
-    L1 -->|"MISS"| L2["3b. L2 Semantic Cache (pgvector HNSW >= 0.95)"]
+    L1 -->|"MISS"| L2["4b. L2 Semantic Cache (pgvector HNSW >= 0.95)"]
     L2 -->|"HIT-L2 (Tenant + SystemPrompt Isolated)"| Client
-    L2 -->|"MISS"| Router["4. TTFT-Aware Circuit Breaker & Pre-First-Byte Failover Router"]
+    L2 -->|"MISS"| Router["5. TTFT-Aware Circuit Breaker & Pre-First-Byte Failover Router"]
     Router -->|"Primary"| OpenAI["OpenAI / Ollama (/v1/chat/completions)"]
     Router -->|"Fallback 1 (SSE Translator)"| Anthropic["Anthropic (/v1/messages)"]
     Router -->|"Fallback 2 (EventStream)"| Bedrock["AWS Bedrock (Converse API)"]
-    Router -->|"Zero-Buffer http.Flusher SSE"| Client
-    Router -.->|"Async Write-Back Pool"| L1
-    Router -.->|"Async Write-Back Pool"| L2
-    Router -.->|"Buffered Channel (4096)"| FinOps["5. Async FinOps Batch Writer (500ms / 200 rows)"]
+    Router --> GuardOut["6. SSE Sliding-Window Output Filter (128-char Lookahead)"]
+    GuardOut -->|"Zero-Buffer http.Flusher SSE (or content_filter)"| Client
+    GuardOut -.->|"Async Write-Back Pool (untainted only)"| L1
+    GuardOut -.->|"Async Write-Back Pool (untainted only)"| L2
+    GuardOut -.->|"Buffered Channel (4096)"| FinOps["7. Async FinOps Batch Writer (500ms / 200 rows)"]
     FinOps -->|"pgx.CopyFrom"| Postgres["PostgreSQL 16 + pgvector"]
-    Router -.->|"GET /metrics"| Prom["Prometheus + Pre-Provisioned Grafana"]
+    GuardOut -.->|"GET /metrics"| Prom["Prometheus + Pre-Provisioned 12-Panel Grafana"]
 ```
 
 ### TTFT-Aware Circuit Breaker State Machine
@@ -146,8 +150,13 @@ k6 run loadtest/ratelimit_burst.js
 - **Trade-Off:** Under extreme sustained DB outage longer than the `4096`-event buffer, new metering events are dropped with a counter increment rather than stalling live client completions (availability prioritized over telemetry).
 
 ### 5. Tuned Shared `*http.Transport` & Context-Propagated Cancellation
-- **Decision:** All upstream provider adapters and HTTP embedders share a single tuned `*http.Transport` (`MaxIdleConns >= 512`, `MaxIdleConnsPerHost >= 128`, `IdleConnTimeout: 90s`, explicit `ResponseHeaderTimeout`, `Client.Timeout: 0` for streaming) and never use `http.DefaultClient` or `http.DefaultTransport`.
+- **Decision:** All upstream provider adapters and HTTP embedders share a single tuned `*http.Transport` (`MaxIdleConns >= 512`, `MaxIdleConnsPerHost >= 128`, `IdleConnTimeout: 90s`, explicit `ResponseHeaderTimeout`, `Client.Timeout: 0` for streaming) and never use `http.DefaultClient` or `http.DefaultTransport`—enforced automatically via AST tests (`internal/invariants/invariants_test.go`).
 - **Why:** Go's default `MaxIdleConnsPerHost = 2` causes massive TCP/TLS connection churn and ephemeral port exhaustion under concurrent streaming workloads. Propagating `r.Context()` into every upstream request guarantees that mid-stream client disconnects abort upstream generation immediately with zero goroutine leaks.
+
+### 6. Strict Runtime Guardrails, SSE Sliding-Window DLP & Budget Caps
+- **Decision:** Every request passes through pure-Go input guardrails (Luhn-validated PII/secret DLP, Unicode-smuggling-aware prompt injection scoring, request bounds, model RBAC, and atomic Redis micro-USD daily budget caps) before cache lookup or upstream dispatch. Streaming outputs pass through a `128`-character sliding lookahead filter before flushing downstream.
+- **Why:** Detecting credit cards with Luhn checksums eliminates false positives on order IDs while catching real PII/secrets (`AKIA...`, `sk-...`, `ghp_...`, JWTs, PEM keys) across SSE chunk boundaries. Any triggered guardrail automatically marks the request/response `CacheTainted` so sensitive or redacted payloads never enter L1/L2 caches.
+- **Trade-Off:** The `128`-char SSE lookahead window adds a tiny tail buffer (typically 1–2 tokens) while keeping proxy overhead well under the `15 ms` p95 SLO and supporting optional pluggable ML classifiers (`InputPlugin` / `OutputPlugin`).
 
 ---
 
@@ -157,9 +166,9 @@ k6 run loadtest/ratelimit_burst.js
 | :--- | :--- |
 | `POST /v1/chat/completions` | OpenAI-compatible JSON & SSE streaming completions with virtual model aliases (`smart-fast`, `claude-fast`, `local-fast`) |
 | `GET /healthz` | Liveness probe |
-| `GET /metrics` | Prometheus metrics (`omnigate_requests_total`, `omnigate_proxy_overhead_seconds`, `omnigate_ttft_seconds`, `omnigate_tokens_total`, `omnigate_cost_usd_total`, `omnigate_cache_savings_usd_total`, `omnigate_failovers_total`, `omnigate_circuit_breaker_state`, `omnigate_ratelimit_rejections_total`) |
-| `GET /admin/circuit-breakers` | Live per-provider circuit state (`CLOSED` / `HALF_OPEN` / `OPEN`), error rate, slow rate, p95 TTFT, and transition count |
-| `GET /admin/finops/summary?window=24h` | Aggregated USD spend by tenant, feature, and provider, cache savings $, cache hit rate, and failover rate |
+| `GET /metrics` | Prometheus metrics (`omnigate_requests_total`, `omnigate_proxy_overhead_seconds`, `omnigate_ttft_seconds`, `omnigate_tokens_total`, `omnigate_cost_usd_total`, `omnigate_cache_savings_usd_total`, `omnigate_failovers_total`, `omnigate_circuit_breaker_state`, `omnigate_ratelimit_rejections_total`, `omnigate_guardrail_triggers_total`, `omnigate_budget_alerts_total`) |
+| `GET /admin/circuit-breakers` | Live per-provider circuit state (`CLOSED` / `HALF_OPEN` / `OPEN`), error rate, slow rate, p95 TTFT, and transition count (protected by `security.admin_api_key` when set) |
+| `GET /admin/finops/summary?window=24h` | Aggregated USD spend by tenant, feature, and provider, cache savings $, cache hit rate, and failover rate (protected by `security.admin_api_key` when set) |
 | `POST /admin/chaos` *(mock-upstream)* | Runtime fault injection (`error_429_rate`, `error_503_rate`, `ttft_ms`, `token_delay_ms`, `tokens_per_response`) |
 
 ---
@@ -171,25 +180,29 @@ omnigate/
 ├── AGENTS.md                        # Systems & networking invariants
 ├── Dockerfile                       # Multi-stage distroless build (<20MB static binaries)
 ├── docker-compose.yml               # Full 7-service stack (OmniGate + Mocks + Redis + pgvector + Prom + Grafana)
-├── .github/workflows/ci.yml         # Multi-OS CI (Ubuntu + Windows): vet, -race, bench, docker build
-├── configs/gateway.yaml             # Virtual model routes, failover chains, circuit breaker, cache & tenants
+├── .github/workflows/ci.yml         # Multi-OS CI (Ubuntu + Windows): vet, -race, govulncheck, bench, docker build
+├── configs/gateway.yaml             # Virtual model routes, failover chains, guardrails, cache & tenants
 ├── cmd/
 │   ├── omnigate/main.go             # Main high-throughput gateway binary
 │   └── mock-upstream/main.go        # Chaos-injectable mock OpenAI + Anthropic SSE server
+├── docs/
+│   └── OMNIGATE_PRODUCT_DOCUMENTATION.md # Full product & technical reference manual
 ├── internal/
 │   ├── config/                      # Strict YAML loader, env interpolation & invariant validation
 │   ├── openai/                      # Canonical OpenAI request/response/SSE structs (unknown-field safe)
 │   ├── provider/                    # Tuned transport + OpenAI/Ollama, Anthropic SSE translator & Bedrock adapters
 │   ├── router/                      # Sliding-window TTFT circuit breaker & pre-first-byte failover router
 │   ├── ratelimit/                   # Atomic Redis Lua dual-bucket (RPM + TPM) & post-stream reconciliation
+│   ├── guardrails/                  # Luhn PII/secret DLP, prompt injection, SSE output filter & daily USD budgets
+│   ├── invariants/                  # go/ast architectural invariant tests enforced in CI
 │   ├── cache/                       # L1 Redis exact + L2 pgvector HNSW semantic cache + SSE replay
 │   ├── finops/                      # Versioned pricing registry & async batched Postgres usage_ledger
-│   ├── metrics/                     # Prometheus collectors & /metrics handler
-│   ├── gateway/                     # HTTP proxy handler & full E2E integration tests
+│   ├── metrics/                     # Prometheus collectors (11 families) & /metrics handler
+│   ├── gateway/                     # HTTP proxy handler, RBAC/admin auth & full E2E integration tests
 │   └── mockupstream/                # Reusable chaos mock server package
 ├── deploy/
 │   ├── prometheus.yml
-│   └── grafana/                     # Pre-provisioned datasource & 10-panel FinOps/latency dashboard
+│   └── grafana/                     # Pre-provisioned datasource & 12-panel FinOps/latency/guardrails dashboard
 └── loadtest/                        # k6 steady load, 3-stage chaos failover & 50-VU rate-limit burst scripts
 ```
 
