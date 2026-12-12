@@ -4,8 +4,8 @@
 | :--- | :--- |
 | **Product Name** | **OmniGate** |
 | **Category** | Multi-Provider LLM Reverse-Proxy Gateway & AI Infrastructure Control Plane |
-| **Version** | `v1.0.0` (Pricing Registry `2025-01`) |
-| **Runtime & Packaging** | Pure Go (`1.23+`, zero CGO), Distroless Static Container (`<20 MB`) |
+| **Version** | `v1.1.0` (Pricing Registry `2025-01`) |
+| **Runtime & Packaging** | Pure Go (`1.26+`, zero CGO), Distroless Static Container (`<20 MB`) |
 | **Repository** | `github.com/Aksh9203/omnigate` |
 | **Audience** | Engineering Leadership, Platform & SRE Teams, Application Developers, Security & FinOps Teams |
 
@@ -20,8 +20,9 @@
    - [3.2 TTFT-Aware Circuit Breaker & Pre-First-Byte Failover](#32-ttft-aware-circuit-breaker--pre-first-byte-failover)
    - [3.3 Atomic Distributed Dual-Bucket Rate Limiter (RPM + TPM)](#33-atomic-distributed-dual-bucket-rate-limiter-rpm--tpm)
    - [3.4 Tenant-Isolated Two-Tier Response Cache (Redis L1 + pgvector HNSW L2)](#34-tenant-isolated-two-tier-response-cache-redis-l1--pgvector-hnsw-l2)
-   - [3.5 Zero-Overhead Async FinOps Metering Pipeline](#35-zero-overhead-async-finops-metering-pipeline)
-   - [3.6 Observability, Prometheus Telemetry & Grafana Dashboard](#36-observability-prometheus-telemetry--grafana-dashboard)
+   - [3.5 Runtime Guardrails, SSE Output DLP, Model RBAC & Daily USD Budget Caps](#35-runtime-guardrails-sse-output-dlp-model-rbac--daily-usd-budget-caps)
+   - [3.6 Zero-Overhead Async FinOps Metering Pipeline](#36-zero-overhead-async-finops-metering-pipeline)
+   - [3.7 Observability, Prometheus Telemetry & Grafana Dashboard](#37-observability-prometheus-telemetry--grafana-dashboard)
 4. [Developer Integration & API Reference](#4-developer-integration--api-reference)
 5. [Configuration Reference (`configs/gateway.yaml`)](#5-configuration-reference-configsgatewayyaml)
 6. [Security, Multi-Tenancy & Systems Invariants](#6-security-multi-tenancy--systems-invariants)
@@ -35,13 +36,14 @@
 
 ### 1.1 The Production LLM Infrastructure Problem
 
-Teams moving Large Language Models from prototypes into customer-facing production services rapidly hit five structural failure modes when application code calls upstream LLM APIs directly:
+Teams moving Large Language Models from prototypes into customer-facing production services rapidly hit six structural failure modes when application code calls upstream LLM APIs directly:
 
 1. **Provider Outages & Tail-Latency Stalls:** Upstream providers experience periodic `429` rate-limit storms, `503` overload errors, and silent Time-To-First-Token (TTFT) stalls that hang user interfaces for 10–30 seconds.
 2. **Protocol Lock-In:** Switching from OpenAI to Anthropic Messages API or AWS Bedrock Converse requires rewriting request schemas, streaming SSE parsers, stop-reason mappers, and token accounting across every calling service.
-3. **Runaway & Unattributed AI Spend:** Without per-tenant/per-feature token metering and response caching, repetitive traffic burns budget unpredictably with no chargeback visibility across business features.
+3. **Runaway & Unattributed AI Spend:** Without per-tenant/per-feature token metering, hard daily USD caps, and response caching, repetitive or abusive traffic burns budget unpredictably with no chargeback visibility across business features.
 4. **Coarse or Racy Rate Limiting:** Application-level or naive `GET/SET` Redis counters fail under burst concurrency and cannot atomically enforce both **Requests Per Minute (RPM)** and **Tokens Per Minute (TPM)**.
 5. **Cross-Tenant Data Leakage in Semantic Caches:** Naive semantic caches store embeddings in a shared vector space, risking catastrophic disclosure of Tenant A's proprietary response to Tenant B.
+6. **PII / Secret Exfiltration & Prompt Injection:** Unfiltered prompts leak credit cards, SSNs, API keys, or private keys to external model providers, while Unicode-obfuscated jailbreaks and cross-chunk streaming leaks slip past naive regex checks.
 
 ### 1.2 What OmniGate Delivers
 
@@ -53,8 +55,9 @@ Teams moving Large Language Models from prototypes into customer-facing producti
 | **Multi-Provider Translation** | OpenAI, Ollama, Anthropic Messages, AWS Bedrock Converse | Transparent cross-protocol request & streaming SSE translation (including Anthropic `message_start` + `message_delta` usage merging). |
 | **Resilience** | Sliding-window TTFT Circuit Breaker + Pre-First-Byte Failover | Zero client-visible errors on `429`/`5xx`/TTFT stalls before token #1; automatic `HALF_OPEN` probe recovery. |
 | **Quota Governance** | Single-`EVALSHA` Redis Lua Dual-Bucket (RPM + TPM) | All-or-nothing atomicity (TPM rejection never wastes RPM) + post-stream token reconciliation. |
-| **Cost Reduction** | Two-Tier Cache: L1 Redis Exact + L2 `pgvector` HNSW Semantic | Strict `(tenant_id, model_alias, system_prompt_hash)` isolation + spec-valid SSE stream replay. |
-| **FinOps & Telemetry** | Async batched Postgres ledger + Prometheus + Grafana | Zero hot-path DB blocking (`4096`-slot channel, `pgx.CopyFrom` batches) + 9 Prometheus metric families + 10-panel dashboard. |
+| **Cost Reduction** | Two-Tier Cache: L1 Redis Exact + L2 `pgvector` HNSW Semantic | Strict `(tenant_id, model_alias, system_prompt_hash)` isolation, automatic taint bypass, and spec-valid SSE stream replay. |
+| **Guardrails & Security** | PII/Secret DLP, Prompt Injection, SSE Output Filter, Model RBAC & Daily USD Budget Caps | Luhn-validated PII & secret scrubbing, Unicode-aware injection scoring, `128`-char SSE sliding-window filter, constant-time API key auth, `403` model RBAC, and atomic Redis `402` daily USD caps. |
+| **FinOps & Telemetry** | Async batched Postgres ledger + Prometheus + Grafana | Zero hot-path DB blocking (`4096`-slot channel, `pgx.CopyFrom` batches) + 11 Prometheus metric families + 12-panel dashboard. |
 | **Zero-Cost Testing** | Built-in Chaos Mock Upstream (`cmd/mock-upstream`) | Full load, failover, and rate-limit verification locally with **`$0` external API spend**. |
 
 ### 1.3 Target Personas
@@ -62,7 +65,8 @@ Teams moving Large Language Models from prototypes into customer-facing producti
 - **Application & Product Engineers:** Integrate once with the standard OpenAI SDK, reference logical aliases like `smart-fast`, tag requests with `X-Feature`, and let OmniGate handle failover, caching, and streaming.
 - **Platform & Infrastructure Engineers:** Manage provider endpoints, failover priority chains, tenant quotas, and connection pools declaratively in a single strictly validated YAML file (`configs/gateway.yaml`).
 - **Site Reliability Engineers (SREs):** Monitor proxy overhead p50/p95/p99, TTFT SLOs, circuit breaker states, and failover transitions via `/metrics`, `/admin/circuit-breakers`, and pre-provisioned Grafana dashboards.
-- **FinOps & Engineering Leadership:** Track real-time USD spend and cache savings by tenant, product feature, and provider via `/admin/finops/summary` and durable PostgreSQL `usage_ledger` records.
+- **Security & Compliance Engineers:** Enforce Luhn-validated PII/secret DLP, Unicode-aware prompt injection blocking, cross-chunk SSE output filtering, per-tenant model RBAC (`allowed_models`), constant-time key verification, and automated AST/vulnerability CI gates across every upstream LLM call.
+- **FinOps & Engineering Leadership:** Enforce hard per-tenant daily USD budget caps (`402 Payment Required` at 100%, soft alerts at 80%) and track real-time USD spend and cache savings by tenant, product feature, and provider via `/admin/finops/summary` and durable PostgreSQL `usage_ledger` records.
 
 ---
 
@@ -78,22 +82,25 @@ flowchart TD
 
     subgraph GW["OmniGate Gateway (Stateless Go Binary)"]
         direction TB
-        Auth["1. Tenant Auth & Context (API Key, Tier, X-Feature)"]
+        Auth["1. Constant-Time Tenant Auth & Model RBAC (401 / 403)"]
         RL["2. Atomic Dual-Bucket Rate Limiter (Redis Lua RPM + TPM)"]
-        Cache["3. Two-Tier Response Cache (L1 Exact -> L2 Semantic)"]
-        Router["4. TTFT-Aware Circuit Breaker & Pre-First-Byte Failover Router"]
-        Trans["5. Protocol & SSE Stream Translator (http.Flusher + Cancel Guard)"]
-        FinOps["6. Async FinOps Pipeline (4096 Channel -> Batch Writer)"]
-        Prom["7. Prometheus Collector (/metrics)"]
+        Budget["3. Daily USD Budget Cap Guard (Redis Micro-USD 402)"]
+        GuardIn["4. Input Guardrails (Bounds, Injection, PII/Secret DLP, Denylist)"]
+        Cache["5. Two-Tier Response Cache (L1 Exact -> L2 Semantic; Taint-Safe)"]
+        Router["6. TTFT-Aware Circuit Breaker & Pre-First-Byte Failover Router"]
+        Trans["7. Protocol Translator + SSE Sliding-Window Output Filter"]
+        FinOps["8. Async FinOps Pipeline (4096 Channel -> Batch Writer)"]
+        Prom["9. Prometheus Collector (/metrics)"]
 
-        Auth --> RL --> Cache --> Router --> Trans
-        Trans -.->|"Async Write-Back Pool"| Cache
+        Auth --> RL --> Budget --> GuardIn --> Cache --> Router --> Trans
+        Trans -.->|"Async Write-Back Pool (if untainted)"| Cache
+        Trans -.->|"Atomic Micro-USD Spend"| Budget
         Trans -.->|"Non-Blocking Push"| FinOps
         Trans -.->|"Counters / Histograms"| Prom
     end
 
     subgraph Data["Data Plane"]
-        Redis["Redis 7\n(Lua RPM/TPM + L1 Exact Cache)"]
+        Redis["Redis 7\n(Lua RPM/TPM + Daily USD Budget + L1 Exact Cache)"]
         PG["PostgreSQL 16 + pgvector\n(HNSW L2 Semantic Cache + usage_ledger)"]
     end
 
@@ -106,11 +113,12 @@ flowchart TD
 
     subgraph Obs["Observability Plane"]
         Prometheus["Prometheus (5s Scrape)"]
-        Grafana["Grafana (10-Panel Dashboard)"]
+        Grafana["Grafana (12-Panel Dashboard)"]
         Prometheus --> Grafana
     end
 
     RL <-->|"Single EVALSHA"| Redis
+    Budget <-->|"INCRBY / Check"| Redis
     Cache <-->|"L1 Get/Set"| Redis
     Cache <-->|"L2 HNSW Cosine"| PG
     FinOps -->|"pgx.CopyFrom Batches"| PG
@@ -134,14 +142,26 @@ sequenceDiagram
     participant P2 as Fallback (Anthropic)
 
     Client->>GW: POST /v1/chat/completions (Bearer key, X-Feature, stream:true)
-    GW->>GW: Authenticate tenant & estimate prompt+output tokens
+    GW->>GW: Constant-time tenant auth & token reservation estimate
     GW->>Redis: EVALSHA dual_token_bucket.lua (RPM + TPM atomic check)
     alt Quota Exceeded
         Redis-->>GW: {allowed:0, retry_after_ms, limit_type}
         GW-->>Client: 429 Too Many Requests + Retry-After + X-RateLimit-*
     end
+    GW->>GW: Enforce Tenant AllowedModels RBAC (403 model_not_allowed)
+    GW->>Redis: Check Daily USD Budget (budget:{tenant}:YYYY-MM-DD)
+    alt Daily Budget Exceeded
+        Redis-->>GW: {allowed:false}
+        GW->>Redis: reconcile_tokens.lua (actual=0 refund)
+        GW-->>Client: 402 Payment Required + X-OmniGate-Budget-Remaining-USD
+    end
+    GW->>GW: Input Guardrails (bounds, injection, PII/secret DLP, denylist)
+    alt Input Blocked
+        GW->>Redis: reconcile_tokens.lua (actual=0 refund)
+        GW-->>Client: 400 Bad Request (X-OmniGate-Guardrail: BLOCKED)
+    end
 
-    GW->>Redis: L1 Exact Lookup (tenant + model + system_prompt_hash + msg_hash)
+    GW->>Redis: L1 Exact Lookup (bypassed if input CacheTainted)
     alt L1 Hit
         Redis-->>GW: Cached completion JSON
         GW->>Redis: EVALSHA reconcile_tokens.lua (actual=0 refund)
@@ -159,15 +179,15 @@ sequenceDiagram
                 GW->>P2: Translate request -> POST /v1/messages (stream:true)
                 P2-->>GW: message_start + first content_block_delta (TTFT OK)
                 GW-->>Client: 200 OK SSE Headers (X-OmniGate-Failover-Count: 1)
-                loop Remaining Tokens
+                loop Remaining Tokens (128-char SSE Output Filter)
                     P2-->>GW: Anthropic SSE delta
-                    GW-->>Client: Translated OpenAI SSE chunk (http.Flusher)
+                    GW-->>Client: Scrubbed OpenAI SSE chunk (http.Flusher) or content_filter stop
                 end
                 P2-->>GW: message_delta (output_tokens) + message_stop
                 GW-->>Client: Final OpenAI usage chunk + data: [DONE]
             end
-            GW--)Redis: Async L1 write-back + reconcile_tokens.lua (actual usage)
-            GW--)PG: Async L2 vector write-back + UsageEvent -> 4096 channel
+            GW--)Redis: Async L1 write-back (if untainted) + reconcile_tokens.lua + INCRBY budget
+            GW--)PG: Async L2 vector write-back (if untainted) + UsageEvent -> 4096 channel
         end
     end
 ```
@@ -311,12 +331,55 @@ OmniGate combines sub-millisecond exact caching with tenant-safe semantic simila
   - `X-Cache-Control` or `Cache-Control` includes `no-cache` or `no-store`
   - `X-Cache-Mode` is `off`, `none`, or `bypass` (`exact` restricts lookup to L1 only; `semantic` or omitted uses L1 → L2)
   - Upstream responses contain `tool_calls`, `function_call`, `content_filter`, or empty text
+  - Input or output runtime guardrails marked the turn `CacheTainted = true` (PII/secret detections, redactions, or blocked content never read from or write back to L1/L2 cache)
 - **SSE Cache Replay:** When a `stream: true` request hits L1 or L2, OmniGate replays the cached completion as a spec-valid OpenAI SSE sequence (role delta → word-boundary content deltas → finish_reason delta → final usage chunk → `data: [DONE]\n\n`) via `http.Flusher`, attaching `X-OmniGate-Cache: HIT-L1|HIT-L2` and `X-OmniGate-Cache-Similarity`.
 - **Async Write-Back:** Populates L1 & L2 via a bounded background worker pool (`write_workers: 4`, `write_queue_size: 256`) that drains cleanly on `SIGTERM`—never adding write latency to client responses.
 
 ---
 
-### 3.5 Zero-Overhead Async FinOps Metering Pipeline
+### 3.5 Runtime Guardrails, SSE Output DLP, Model RBAC & Daily USD Budget Caps
+
+OmniGate includes a pure-Go, zero-CGO runtime security and governance engine (`internal/guardrails/`) integrated directly into the request and streaming response lifecycle:
+
+#### 1. PII & Secret DLP (`internal/guardrails/dlp.go`)
+Scans both inbound messages and outbound completions (JSON and streaming SSE) with false-positive-resistant detectors:
+- **PII Detectors:** Credit cards (**Luhn checksum validated** so random 16-digit IDs do not false-positive), US SSNs (**SSA area/group/serial validation** excluding `000`, `666`, `9xx`), email addresses, and phone numbers.
+- **Secret Detectors:** AWS access keys (`AKIA...`/`ASIA...`), OpenAI/Anthropic API keys (`sk-...`, `sk-ant-...`, `sk-proj-...`), GitHub PATs (`ghp_...`, `github_pat_...`), JSON Web Tokens (`eyJ...`), and PEM private key blocks (`-----BEGIN ... PRIVATE KEY-----`).
+- **Configurable Actions:** Independent `pii.action` (default `"redact"`, replacing matches with typed markers such as `[REDACTED_CREDIT_CARD]` or `[REDACTED_EMAIL]`) and `pii.secret_action` (default `"block"`), plus `"audit"` mode for shadow rollouts.
+- **Automatic Cache Tainting:** Any PII or secret finding sets `CacheTainted = true`, guaranteeing sensitive prompts or scrubbed completions never read from or write back to L1 Redis or L2 `pgvector` caches.
+
+#### 2. Prompt Injection & Unicode Smuggling Detector (`internal/guardrails/injection.go`)
+- **Unicode Normalization:** Strips zero-width and bidirectional override runes (`U+200B..U+200F`, `U+202A..U+202E`, `U+2060..U+2069`, `U+FEFF`) before pattern matching so invisible-character obfuscation cannot evade detection.
+- **Trusted vs. Untrusted Scoping:** Evaluates **non-system** messages (`user`, `tool`, etc.) so legitimate developer `system`/`developer` prompts are never falsely flagged.
+- **Weighted Multi-Signal Scoring:** Scores instruction overrides, system-prompt exfiltration attempts, role-delimiter smuggling (`<|im_start|>`, `### System:`), jailbreak personas, and invisible-character smuggling against `prompt_injection.threshold` (default `0.70`), enforcing `"block"` or `"audit"`.
+
+#### 3. SSE Sliding-Window Output Filter (`internal/guardrails/stream_filter.go`)
+LLMs stream tokens incrementally, meaning a secret key (`sk-proj-...`) or credit card number is frequently split across multiple SSE deltas. OmniGate's `StreamOutputFilter` buffers a configurable lookahead tail (`output_stream_window_chars`, default `128` characters):
+- **Cross-Chunk Detection:** Scans the combined `pending + incoming_delta` window on every chunk, emitting only the verified safe prefix via `http.Flusher` while keeping the tail buffered until safe or stream completion.
+- **In-Flight Redaction or Clean Termination:** In `"redact"` mode, sensitive tokens are scrubbed cleanly before forwarding to the client; in `"block"` mode, the upstream stream is canceled immediately and the client receives a spec-compliant final chunk with `finish_reason: "content_filter"` followed by `data: [DONE]\n\n`.
+- **Cache Protection:** Any output finding taints the stream so the post-stream write-back pool skips caching.
+
+#### 4. Request Bounds, Custom Denylist & Pluggable Classifiers (`engine.go`, `types.go`)
+- **Structural Request Bounds:** Enforces `max_messages` (default `128`), `max_prompt_chars` (default `100,000`), and `max_output_tokens` (clamping or capping per-tenant `max_output_tokens`, global default `8192`) to prevent prompt-stuffing DoS and runaway completion bills.
+- **Custom Regex Denylist:** Compiles and evaluates operator-defined `denylist.patterns` on inbound and outbound text (`"block"`, `"redact"`, or `"audit"`).
+- **Extensible Plugin Interfaces:** Exposes `InputPlugin` and `OutputPlugin` Go interfaces so enterprise deployments can plug in external ML safety classifiers (e.g., Llama Guard, Lakera, or internal moderation microservices) alongside the zero-latency built-in rules.
+
+#### 5. Atomic Daily USD Budget Cap Guard (`internal/guardrails/budget.go`)
+- **Exact Integer Micro-USD Accounting:** Tracks per-tenant daily spend in Redis using atomic integer increments (`1 USD = 1,000,000 micro-USD`) under key `{key_prefix}:{tenant_id}:YYYY-MM-DD` (UTC) with an automatic `48h` TTL—eliminating floating-point drift under concurrent load.
+- **Enforcement & Telemetry:**
+  - Checks spend pre-request against `tenant.daily_budget_usd` and returns `X-OmniGate-Budget-Remaining-USD` on allowed responses.
+  - Emits `omnigate_budget_alerts_total{level="soft_80pct"}` once spend crosses `soft_alert_ratio` (default `0.80`).
+  - Hard-blocks at `100%` with `402 Payment Required` (`type: "budget_error"`, `code: "budget_exceeded"`), refunds reserved TPM tokens, and increments `omnigate_budget_alerts_total{level="hard_exceeded"}`.
+  - Records actual USD spend asynchronously/post-completion from FinOps pricing; respects `budget.fail_open_on_redis_error` (default `true`).
+
+#### 6. Constant-Time Auth, Model RBAC & Protected Admin Endpoints (`internal/gateway/gateway.go`)
+- **Constant-Time Key Comparison:** Both tenant API keys and the optional `security.admin_api_key` are verified via `crypto/subtle.ConstantTimeCompare` to eliminate timing side-channels.
+- **Per-Tenant Model RBAC:** Enforces `tenants[].allowed_models` prior to cache/upstream execution, returning `403 Forbidden` (`type: "permission_error"`, `code: "model_not_allowed"`) and refunding reserved TPM tokens when a tenant targets an unauthorized alias.
+- **Admin Endpoint Protection:** Setting `security.admin_api_key` (`OMNIGATE_ADMIN_API_KEY`) gates `/admin/circuits`, `/admin/circuit-breakers`, and `/admin/finops/summary` behind `X-Admin-Key` or `Authorization: Bearer <key>`.
+
+---
+
+### 3.6 Zero-Overhead Async FinOps Metering Pipeline
 
 OmniGate decouples financial metering from request serving (`internal/finops/`):
 
@@ -344,7 +407,7 @@ OmniGate decouples financial metering from request serving (`internal/finops/`):
 
 ---
 
-### 3.6 Observability, Prometheus Telemetry & Grafana Dashboard
+### 3.7 Observability, Prometheus Telemetry & Grafana Dashboard
 
 #### Prometheus Metric Catalog (`GET /metrics`, `internal/metrics/prometheus.go`)
 
@@ -359,10 +422,12 @@ OmniGate decouples financial metering from request serving (`internal/finops/`):
 | `omnigate_failovers_total` | Counter | `from_provider`, `to_provider`, `reason` | Automatic failover transitions (`http_429`, `http_5xx`, `ttft_timeout`, `premature_eof`, `transport_error`). |
 | `omnigate_circuit_breaker_state` | Gauge | `provider` | Live breaker state (`0=CLOSED`, `1=HALF_OPEN`, `2=OPEN`), synced on every scrape. |
 | `omnigate_ratelimit_rejections_total` | Counter | `tenant`, `limit_type` | Total `429` rejections split by `rpm` vs `tpm`. |
+| `omnigate_guardrail_triggers_total` | Counter | `tenant`, `direction`, `rule`, `action` | Guardrail triggers by direction (`input`\|`output`), rule (`pii_*`, `secret_*`, `prompt_injection`, `denylist`, `bounds`), and action (`block`\|`redact`\|`audit`). |
+| `omnigate_budget_alerts_total` | Counter | `tenant`, `level` | Daily USD budget alerts (`soft_80pct`) and hard stops (`hard_exceeded`). |
 
 #### Pre-Provisioned Grafana Dashboard (`deploy/grafana/dashboards/omnigate.json`)
 
-Auto-provisioned on `http://localhost:3000` (`admin`/`admin`) with 10 live panels:
+Auto-provisioned on `http://localhost:3000` (`admin`/`admin`) with 12 live panels:
 1. **Requests / sec** (by HTTP status & cache tier)
 2. **Proxy Overhead p50 / p95 / p99** (gateway-only overhead)
 3. **TTFT by Provider (p50 & p95)**
@@ -373,6 +438,8 @@ Auto-provisioned on `http://localhost:3000` (`admin`/`admin`) with 10 live panel
 8. **Per-Tenant & Per-Feature Cost Burn Rate ($/hr)**
 9. **Rate-Limit Rejections (429 / min)**
 10. **Token Throughput** (input vs output tokens/sec)
+11. **Guardrail Triggers / min** (by direction, rule & action)
+12. **Daily Budget Alerts & Hard Stops** (`soft_80pct` vs `hard_exceeded`)
 
 ---
 
@@ -435,8 +502,8 @@ console.log(resp.choices[0].message.content);
 | `POST /v1/chat/completions` | Yes (`Bearer` or `X-API-Key`) | Canonical OpenAI chat completions (non-streaming JSON and streaming SSE). |
 | `GET /healthz` | No | Liveness probe returning `{"status":"ok","service":"omnigate"}`. |
 | `GET /metrics` | No | Prometheus exposition endpoint. |
-| `GET /admin/circuit-breakers` *(alias: `/admin/circuits`)* | No | JSON array of per-provider `CircuitSnapshot`s (`state`, `error_rate`, `slow_rate`, `p95_ttft`, `transitions`). |
-| `GET /admin/finops/summary?window=24h` | No | JSON `FinOpsSummary` with spend by tenant, feature, and provider, cache savings $, cache hit rate, and failover rate. |
+| `GET /admin/circuit-breakers` *(alias: `/admin/circuits`)* | Optional (`X-Admin-Key` or `Bearer` when `security.admin_api_key` is set) | JSON array of per-provider `CircuitSnapshot`s (`state`, `error_rate`, `slow_rate`, `p95_ttft`, `transitions`). |
+| `GET /admin/finops/summary?window=24h` | Optional (`X-Admin-Key` or `Bearer` when `security.admin_api_key` is set) | JSON `FinOpsSummary` with spend by tenant, feature, and provider, cache savings $, cache hit rate, and failover rate. |
 | `POST /admin/chaos` *(mock-upstream)* | No | Updates runtime fault injection (`error_429_rate`, `error_503_rate`, `ttft_ms`, `token_delay_ms`, `tokens_per_response`). |
 | `GET /admin/stats` *(mock-upstream)* | No | Live request, active stream, canceled stream, and error injection counters. |
 
@@ -448,6 +515,7 @@ console.log(resp.choices[0].message.content);
 | :--- | :--- | :--- |
 | `Authorization` | `Bearer tenant-acme-key` | Primary tenant authentication header. |
 | `X-API-Key` | `tenant-acme-key` | Alternative tenant authentication header. |
+| `X-Admin-Key` | `<admin-key>` | Admin endpoint authentication header (alternative to `Authorization: Bearer`) when `security.admin_api_key` is configured. |
 | `X-Feature` | `checkout-assistant` | FinOps & Prometheus feature attribution tag (defaults to `"default"`). |
 | `X-Cache-Mode` | `semantic` \| `exact` \| `off` | Controls L1/L2 lookup (`semantic` = L1+L2, `exact` = L1 only, `off` = bypass). |
 | `X-Cache-Control` / `Cache-Control` | `no-cache` \| `no-store` | Forces cache bypass for both reads and writes. |
@@ -464,6 +532,8 @@ console.log(resp.choices[0].message.content);
 | `X-OmniGate-Proxy-Overhead-Ms` | `1.420` | Gateway-only overhead in milliseconds excluding upstream wait. |
 | `X-OmniGate-Cache` | `HIT-L1` \| `HIT-L2` \| `MISS` \| `BYPASS` | Cache resolution outcome. |
 | `X-OmniGate-Cache-Similarity` | `0.9742` | Cosine similarity score (present on `HIT-L2` hits). |
+| `X-OmniGate-Guardrail` | `BLOCKED` \| `REDACTED` | Present when runtime guardrails blocked a request or redacted PII/secrets in-flight. |
+| `X-OmniGate-Budget-Remaining-USD` | `48.721500` | Remaining daily USD budget for the tenant (present when `daily_budget_usd > 0` and Redis budget check succeeded). |
 | `X-RateLimit-Limit-Requests` | `600` | Tenant RPM quota. |
 | `X-RateLimit-Remaining-Requests` | `599` | Remaining RPM tokens in bucket. |
 | `X-RateLimit-Limit-Tokens` | `200000` | Tenant TPM quota. |
@@ -486,12 +556,14 @@ All error responses conform to OpenAI's canonical JSON error envelope:
 
 | HTTP Status | Condition |
 | :---: | :--- |
-| `400` | Malformed JSON body, missing `model`, empty `messages`, or invalid `?window=` duration. |
-| `401` | Missing or unrecognized tenant API key. |
+| `400` | Malformed JSON body, missing `model`, empty `messages`, invalid `?window=` duration, or runtime guardrail block (`code: "guardrail_blocked"`, `X-OmniGate-Guardrail: BLOCKED`). |
+| `401` | Missing or unrecognized tenant API key (`code: "invalid_api_key"`) or admin API key (`code: "invalid_admin_key"`). |
+| `402` | Tenant exceeded `daily_budget_usd` (`type: "budget_error"`, `code: "budget_exceeded"`). |
+| `403` | Tenant requested a model alias outside `tenants[].allowed_models` (`type: "permission_error"`, `code: "model_not_allowed"`). |
 | `404` | Requested virtual model alias not found in `models`. |
 | `429` | Tenant RPM/TPM quota exceeded (includes `Retry-After` + `X-RateLimit-*`) or upstream rate limit exhausted across all fallbacks. |
 | `502` | Unclassified upstream transport failure after exhausting failover chain. |
-| `503` | All providers unavailable or Redis down with `fail_open_on_redis_error: false`. |
+| `503` | All providers unavailable, or Redis down with `fail_open_on_redis_error: false` (rate limiter or budget guard). |
 | `504` | All providers exceeded `ttft_timeout` before emitting token #1. |
 
 ---
@@ -506,6 +578,7 @@ OmniGate validates configuration strictly on boot (`yaml.Decoder.KnownFields(tru
 | | `read_header_timeout` / `read_timeout` | `10s` / `60s` | Protects against slowloris headers/bodies. |
 | | `write_timeout` | `0s` | Must remain `0s` so long-lived SSE streams are governed by `r.Context()`. |
 | | `idle_timeout` / `shutdown_timeout` | `120s` / `15s` | Graceful drain window on `SIGTERM`. |
+| **`security`** | `admin_api_key` | `""` | Optional key (`${OMNIGATE_ADMIN_API_KEY:-}`) protecting `/admin/*` via `X-Admin-Key` or `Authorization: Bearer` (constant-time compared). |
 | **`transport`** | `max_idle_conns` | `512` | **Hard invariant: must be `>= 512`.** |
 | | `max_idle_conns_per_host` | `128` | **Hard invariant: must be `>= 128`.** |
 | | `idle_conn_timeout` | `90s` | Must be `> 0`. |
@@ -529,9 +602,16 @@ OmniGate validates configuration strictly on boot (`yaml.Decoder.KnownFields(tru
 | | `max_temperature` | `0.2` | Requests with `temperature > max_temperature` bypass cache. |
 | | `write_workers` / `write_queue_size` | `4` / `256` | Bounded async write-back pool. |
 | | `embedder.type` / `dimensions` / `timeout` | `mock` / `384` / `5s` | Supports `mock`, `openai`, or `ollama`. |
+| **`guardrails`** | `enabled`, `output_stream_window_chars` | `false` (`true` in yaml), `128` | Enables runtime guardrails engine and sets SSE sliding-window lookahead size. |
+| | `max_messages`, `max_prompt_chars`, `max_output_tokens` | `128`, `100000`, `8192` | Structural request bounds protecting against prompt-stuffing DoS and runaway completions. |
+| | `pii.{enabled, action, secret_action, scan_output}` | `true`, `"redact"`, `"block"`, `true` | Luhn-validated PII & secret DLP actions (`"redact"` \| `"block"` \| `"audit"`) + outbound/SSE scanning. |
+| | `prompt_injection.{enabled, action, threshold}` | `true`, `"block"`, `0.70` | Unicode-normalized prompt injection detector threshold (`0.0`–`1.0`) and action. |
+| | `denylist.{action, patterns}` | `"block"`, `[]` | Custom Go RE2 regex denylist applied to inbound and outbound content. |
+| | `budget.{enabled, key_prefix, soft_alert_ratio, fail_open_on_redis_error}` | `true`, `"budget"`, `0.80`, `true` | Atomic Redis micro-USD daily spend cap guard (`402` at 100%, alert metric at `soft_alert_ratio`). |
 | **`providers`** | `type`, `base_url`, `api_key`, `timeout` | `60s` | `type` ∈ `{openai, ollama, anthropic, bedrock}`; Bedrock also accepts `aws_region`, `aws_access_key_id`, `aws_secret_access_key`. |
 | **`models`** | `targets[].{provider, model, priority, ttft_timeout}` | `ttft_timeout: 5s` | Automatically sorted ascending by `priority`. |
 | **`tenants`** | `id`, `name`, `api_key`, `tier`, `rpm_limit`, `tpm_limit` | — | Unique `id` and `api_key` enforced; `tier` ∈ `{free, pro, enterprise}`. |
+| | `daily_budget_usd`, `max_output_tokens`, `allowed_models` | `0`, `0`, `[]` | Optional per-tenant daily USD cap (`402`), output token cap override, and model alias RBAC allowlist (`403`). |
 
 ---
 
@@ -544,10 +624,13 @@ OmniGate enforces six non-negotiable engineering invariants across the codebase 
 3. **Zero Hot-Path DB Blocking:** PostgreSQL writes never execute synchronously on request handling paths; `UsageEvent` records flow through a `4096`-buffered channel to an async `pgx.CopyFrom` batch worker with graceful `SIGTERM` flush.
 4. **Atomic Rate Limiting Only:** Single-script Redis Lua check-and-deduct prevents concurrent burst race leaks and guarantees standard `X-RateLimit-*` + `Retry-After` headers.
 5. **Strict Multi-Tenant Cache Isolation:** Both L1 Redis keys and L2 `pgvector` SQL queries **mandatorily** require and filter by `tenant_id` AND `system_prompt_hash`—rejecting empty scopes defensively so cross-tenant or cross-system-prompt leakage is impossible by construction.
-6. **Hardened Packaging & Zero-Cost Local Verification:**
-   - Inbound request bodies capped at `10 MiB` (`io.LimitReader`) to prevent memory exhaustion.
-   - Multi-stage distroless container runs as `nonroot:nonroot` with no shell or package manager.
-   - Secrets (`OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `POSTGRES_PASSWORD`, tenant API keys) are injected strictly via environment variable interpolation.
+6. **Runtime Guardrails, Constant-Time Auth & Automated CI Invariants:**
+   - Inbound request bodies capped at `10 MiB` (`io.LimitReader`) alongside configurable `max_messages`, `max_prompt_chars`, and `max_output_tokens` bounds.
+   - Constant-time API key comparison (`crypto/subtle.ConstantTimeCompare`) for both tenant keys and `security.admin_api_key`, plus `allowed_models` RBAC (`403`) and atomic daily USD budget caps (`402`).
+   - Cache taint propagation guarantees prompts or streamed outputs triggering PII/secret DLP never poison L1/L2 caches.
+   - Pure-Go `go/ast` architectural invariant tests (`internal/invariants/invariants_test.go`) statically fail CI if any package under `cmd/` or `internal/` introduces `http.DefaultClient`/`http.DefaultTransport`, imports CGO (`"C"`), or imports PostgreSQL/Redis drivers directly in `internal/gateway/`.
+   - Multi-stage distroless container (`golang:alpine` builder → `gcr.io/distroless/static-debian12:nonroot`) runs as `nonroot:nonroot` with no shell or package manager, and CI runs `govulncheck ./...` on every push/PR.
+   - Secrets (`OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `OMNIGATE_ADMIN_API_KEY`, `POSTGRES_PASSWORD`, tenant API keys) are injected strictly via environment variable interpolation.
    - Pure Go (`CGO_ENABLED=0`) builds cleanly on Windows, Linux, and macOS, with all unit, integration, and load tests executable locally at `$0` external API spend.
 
 ---
@@ -573,10 +656,11 @@ Measured on **Intel Core Ultra 9 185H** (Windows 11, Go `1.27.4`, `CGO_ENABLED=0
 
 | Test Layer | Tooling | What It Proves |
 | :--- | :--- | :--- |
-| **Unit & Concurrency Suite** | `go test -race -count=1 ./...` (pure Go + `miniredis/v2` + injectable clocks) | Deterministic CB transitions (0 sleeps), 50-goroutine `RPM=10` exact 10/40 split, TPM rejection preserving RPM, post-stream refund clamping, L1/L2 tenant & system-prompt isolation, 1,000 concurrent FinOps events with 0 drops. |
-| **End-to-End Integration Suite** | `internal/gateway/*_e2e_test.go` against in-process `mockupstream` | Non-streaming & SSE across OpenAI + Anthropic, mid-stream cancel with zero goroutine leaks, dual-mock `503` & TTFT failover, SSE cache replay, `/metrics` 9-family verification, `/admin/finops/summary`. |
+| **Unit & Concurrency Suite** | `go test -race -count=1 ./...` (55 tests across 10 packages; `miniredis/v2` + injectable clocks) | Deterministic CB transitions (0 sleeps), 50-goroutine `RPM=10` exact 10/40 split, TPM rejection preserving RPM, post-stream refund clamping, L1/L2 tenant & system-prompt isolation, 1,000 concurrent FinOps events with 0 drops, Luhn/SSA DLP, Unicode injection detection, cross-chunk SSE sliding-window filter, and atomic Redis daily USD budget caps. |
+| **AST Architectural Invariants** | `internal/invariants/invariants_test.go` (`go/ast` static analysis) | Proves zero `http.DefaultClient`/`http.DefaultTransport` references, zero direct DB imports in `internal/gateway/`, and zero CGO (`"C"`) imports across `cmd/` and `internal/`. |
+| **End-to-End Integration Suite** | `internal/gateway/*_e2e_test.go` (`guardrails_e2e_test.go`, etc.) against in-process `mockupstream` | Non-streaming & SSE across OpenAI + Anthropic, mid-stream cancel with zero goroutine leaks, dual-mock `503` & TTFT failover, SSE cache replay, PII redaction, prompt injection blocking, cross-chunk SSE output redaction/blocking, `403` model RBAC, `402` daily USD budget cap, `/admin/*` key protection, `/metrics` 11-family verification, `/admin/finops/summary`. |
 | **k6 Load & Chaos Suite** | `loadtest/steady_load.js`, `chaos_failover.js`, `ratelimit_burst.js` | 20→100→200 VU steady load (`p95 < 15ms`, `<0.1%` error), 3-stage live chaos trip & `HALF_OPEN` recovery (`>99%` availability), 50-VU concurrent rate-limit burst (`0` 5xx). |
-| **Multi-OS CI Pipeline** | `.github/workflows/ci.yml` (`ubuntu-latest` + `windows-latest`) | Zero-CGO builds, `go vet`, `go test -race`, micro-benchmarks, `docker compose config`, and `<20 MB` distroless image builds on every push/PR. |
+| **Multi-OS CI Pipeline** | `.github/workflows/ci.yml` (`ubuntu-latest` + `windows-latest`, Go `stable`) | Zero-CGO builds, `go vet`, `go test -race`, `govulncheck ./...` vulnerability scan, micro-benchmarks, `docker compose config`, and `<20 MB` distroless image builds on every push/PR. |
 
 ---
 
@@ -585,7 +669,7 @@ Measured on **Intel Core Ultra 9 185H** (Windows 11, Go `1.27.4`, `CGO_ENABLED=0
 ### 8.1 Container & Docker Compose Deployment
 
 - **Single-Command Local / Staging Stack:** `docker compose up --build` starts Redis 7, PostgreSQL 16 (`pgvector`), Primary & Backup Chaos Mock Upstreams, OmniGate (`:8080`), Prometheus (`:9090`), and Grafana (`:3000`).
-- **Multi-Stage Distroless Image:** `Dockerfile` compiles statically linked Linux binaries (`CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-s -w"`) into `gcr.io/distroless/static-debian12:nonroot` (includes Mozilla CA certificates for TLS calls to OpenAI/Anthropic/Bedrock).
+- **Multi-Stage Distroless Image:** `Dockerfile` compiles statically linked Linux binaries (`FROM golang:alpine AS builder`, `CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-s -w"`) into `gcr.io/distroless/static-debian12:nonroot` (includes Mozilla CA certificates for TLS calls to OpenAI/Anthropic/Bedrock).
 
 ### 8.2 Production Horizontal Scaling Topology
 
@@ -600,7 +684,9 @@ OmniGate gateway pods are **stateless** with respect to rate limits, caches, and
 | Scenario | Gateway Behavior | Operator Action |
 | :--- | :--- | :--- |
 | **Primary LLM Provider Outage (`503`/`429`/TTFT Stall)** | Primary breaker trips `OPEN`; traffic routes directly to Fallback #1 in `<50 ms`; `omnigate_circuit_breaker_state{provider=...}` = `2`; `omnigate_failovers_total` increments. | Monitor `GET /admin/circuit-breakers`. No manual intervention required—OmniGate automatically probes `HALF_OPEN` after `open_cooldown` (15s) and restores primary traffic once `probe_requests` (3) fast probes succeed. |
-| **Redis Outage** | With `fail_open_on_redis_error: true` (default), rate limiting fails open with warning logs/counters and L1 cache degrades gracefully to `MISS`. | Restore Redis connectivity; gateway auto-reconnects via `go-redis/v9` pool without restart. Set `fail_open_on_redis_error: false` if strict quota enforcement overrides availability. |
+| **Redis Outage** | With `fail_open_on_redis_error: true` (default), rate limiting and daily USD budget checks fail open with warning logs/counters and L1 cache degrades gracefully to `MISS`. | Restore Redis connectivity; gateway auto-reconnects via `go-redis/v9` pool without restart. Set `fail_open_on_redis_error: false` if strict quota/budget enforcement overrides availability. |
+| **Tenant Daily Budget Exhausted (`402`)** | Once daily spend reaches `tenants[].daily_budget_usd`, requests receive `402 Payment Required` (`code: "budget_exceeded"`), reserved TPM tokens are refunded, and `omnigate_budget_alerts_total{level="hard_exceeded"}` increments (following an `80%` `soft_80pct` alert). | Inspect spend via `GET /admin/finops/summary` and Grafana Panel 12. Raise `daily_budget_usd` in `configs/gateway.yaml` (or wait for UTC midnight rollover) to restore tenant access. |
+| **Guardrail Tuning / False Positives** | Blocked requests return `400` (`X-OmniGate-Guardrail: BLOCKED`), redacted turns return `200` (`X-OmniGate-Guardrail: REDACTED`), and all triggers emit `omnigate_guardrail_triggers_total{tenant,direction,rule,action}`. | Roll out new regex denylists or tighter `prompt_injection.threshold` values in `"audit"` mode first, monitor Grafana Panel 11, then switch to `"redact"` or `"block"`. |
 | **PostgreSQL Outage** | L2 semantic cache degrades cleanly to `MISS` (L1 exact cache continues serving). FinOps `LedgerWorker` buffers up to `4096` events and logs batch write warnings without blocking client completions. | Restore PostgreSQL; buffered events flush on the next 500ms tick. |
 | **Zero-Downtime Rolling Deploy** | On `SIGTERM`, `http.Server.Shutdown` drains active SSE streams up to `shutdown_timeout` (15s), then `Gateway.Close()` flushes all queued L1/L2 cache writes and FinOps `UsageEvent` batches cleanly. | Configure Kubernetes `terminationGracePeriodSeconds: 30` (greater than `shutdown_timeout` + 5s ledger flush). |
 
@@ -613,7 +699,7 @@ OmniGate/
 ├── AGENTS.md                                  # Non-negotiable systems & networking invariants
 ├── Dockerfile                                 # Multi-stage distroless build (omnigate + mock-upstream)
 ├── docker-compose.yml                         # 7-service turnkey deployment stack
-├── .github/workflows/ci.yml                   # Multi-OS CI (Ubuntu + Windows) + Docker verification
+├── .github/workflows/ci.yml                   # Multi-OS CI (Ubuntu + Windows), govulncheck & Docker verification
 ├── configs/
 │   └── gateway.yaml                           # Reference YAML configuration with env interpolation
 ├── cmd/
@@ -627,16 +713,18 @@ OmniGate/
 │   ├── provider/                              # Tuned http.Transport + OpenAI/Ollama, Anthropic SSE & Bedrock adapters
 │   ├── router/                                # Sliding-window TTFT circuit breaker & pre-first-byte failover router
 │   ├── ratelimit/                             # Atomic Redis Lua scripts (RPM+TPM, reconciliation) & middleware
+│   ├── guardrails/                            # PII/Secret DLP, prompt injection, SSE sliding-window filter & USD budget cap
 │   ├── cache/                                 # Embedder (HTTP + Mock), Redis L1, pgvector L2, SSE replay & async pool
 │   ├── finops/                                # Versioned pricing registry & async pgx.CopyFrom usage_ledger worker
-│   ├── metrics/                               # Isolated Prometheus registry & 9 metric families
-│   ├── gateway/                               # Core HTTP reverse-proxy handler, admin APIs, E2E & load tests
+│   ├── metrics/                               # Isolated Prometheus registry & 11 metric families
+│   ├── invariants/                            # Pure-Go AST static tests enforcing AGENTS.md invariants
+│   ├── gateway/                               # Core HTTP reverse-proxy handler, constant-time auth/RBAC, admin APIs & E2E tests
 │   └── mockupstream/                          # Reusable OpenAI + Anthropic chaos mock server library
 ├── deploy/
 │   ├── prometheus.yml                         # Prometheus 5s scrape configuration
 │   └── grafana/
 │       ├── provisioning/                      # Auto-provisioned Prometheus datasource & dashboard loader
-│       └── dashboards/omnigate.json           # 10-panel FinOps & latency observability dashboard
+│       └── dashboards/omnigate.json           # 12-panel FinOps, guardrails & latency observability dashboard
 └── loadtest/
     ├── README.md                              # Reproducible k6 & Go benchmark runbook
     ├── steady_load.js                         # 20->100->200 VU throughput & proxy overhead benchmark
