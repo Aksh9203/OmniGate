@@ -1,6 +1,7 @@
 package cache
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -152,14 +153,28 @@ func CanonicalizeRequest(req *openai.ChatCompletionRequest) (systemPromptHash, m
 	var promptParts []string
 
 	type canonMsg struct {
-		Role    string `json:"role"`
-		Content string `json:"content"`
+		Role       string          `json:"role"`
+		Content    string          `json:"content"`
+		Name       string          `json:"name,omitempty"`
+		ToolCallID string          `json:"tool_call_id,omitempty"`
+		ToolCalls  json.RawMessage `json:"tool_calls,omitempty"`
+	}
+	type canonPayload struct {
+		Messages  []canonMsg           `json:"messages"`
+		MaxTokens int                  `json:"max_tokens,omitempty"`
+		Stop      openai.StopSequences `json:"stop,omitempty"`
 	}
 	canon := make([]canonMsg, 0, len(req.Messages))
 
 	for _, m := range req.Messages {
 		text := strings.TrimSpace(m.Content.Text())
-		canon = append(canon, canonMsg{Role: m.Role, Content: text})
+		canon = append(canon, canonMsg{
+			Role:       m.Role,
+			Content:    text,
+			Name:       m.Name,
+			ToolCallID: m.ToolCallID,
+			ToolCalls:  m.ToolCalls,
+		})
 		switch m.Role {
 		case "system", "developer":
 			if text != "" {
@@ -176,7 +191,12 @@ func CanonicalizeRequest(req *openai.ChatCompletionRequest) (systemPromptHash, m
 	sysSum := sha256.Sum256([]byte(sysJoined))
 	systemPromptHash = hex.EncodeToString(sysSum[:])
 
-	canonBytes, _ := json.Marshal(canon)
+	maxTok, _ := req.EffectiveMaxTokens()
+	canonBytes, _ := json.Marshal(canonPayload{
+		Messages:  canon,
+		MaxTokens: maxTok,
+		Stop:      req.Stop,
+	})
 	msgSum := sha256.Sum256(canonBytes)
 	messagesHash = hex.EncodeToString(msgSum[:])
 
@@ -190,6 +210,12 @@ func IsRequestEligible(req *openai.ChatCompletionRequest, headers http.Header, m
 		return false, false
 	}
 	if req.Temperature != nil && *req.Temperature > maxTemp {
+		return false, false
+	}
+	if req.N != nil && *req.N > 1 {
+		return false, false
+	}
+	if hasNonCacheableRequestFields(req) {
 		return false, false
 	}
 	if hasNoCacheHeader(headers) {
@@ -207,6 +233,48 @@ func IsRequestEligible(req *openai.ChatCompletionRequest, headers http.Header, m
 	default:
 		return true, true
 	}
+}
+
+func hasNonCacheableRequestFields(req *openai.ChatCompletionRequest) bool {
+	for _, key := range []string{"tools", "functions", "tool_choice", "function_call", "response_format"} {
+		if raw, ok := req.Extra[key]; ok {
+			trimmed := bytes.TrimSpace(raw)
+			if len(trimmed) > 0 && !bytes.Equal(trimmed, []byte("null")) {
+				return true
+			}
+		}
+	}
+	for _, m := range req.Messages {
+		if m.ToolCallID != "" {
+			return true
+		}
+		if trimmed := bytes.TrimSpace(m.ToolCalls); len(trimmed) > 0 && !bytes.Equal(trimmed, []byte("null")) && !bytes.Equal(trimmed, []byte("[]")) {
+			return true
+		}
+		if hasNonTextContentPart(m.Content.Raw) {
+			return true
+		}
+	}
+	return false
+}
+
+func hasNonTextContentPart(raw json.RawMessage) bool {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || trimmed[0] != '[' {
+		return false
+	}
+	var parts []struct {
+		Type string `json:"type"`
+	}
+	if err := json.Unmarshal(trimmed, &parts); err != nil {
+		return true
+	}
+	for _, p := range parts {
+		if p.Type != "" && p.Type != "text" {
+			return true
+		}
+	}
+	return false
 }
 
 func hasNoCacheHeader(headers http.Header) bool {

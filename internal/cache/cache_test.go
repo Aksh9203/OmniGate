@@ -409,3 +409,70 @@ func TestSSEReplayProducesSpecValidStream(t *testing.T) {
 		t.Fatalf("unexpected replayed text: %q", text.String())
 	}
 }
+
+func TestCacheEligibilityAndCanonicalizationEdgeCases(t *testing.T) {
+	// 1. Multimodal image_url, tools, response_format, n > 1, and ToolCalls must bypass cache.
+	n2 := 2
+	nonCacheable := []*openai.ChatCompletionRequest{
+		{
+			Model:    "smart-fast",
+			N:        &n2,
+			Messages: []openai.Message{{Role: "user", Content: openai.StringContent("hi")}},
+		},
+		{
+			Model:    "smart-fast",
+			Messages: []openai.Message{{Role: "user", Content: openai.StringContent("hi")}},
+			Extra:    map[string]json.RawMessage{"tools": json.RawMessage(`[{"type":"function"}]`)},
+		},
+		{
+			Model:    "smart-fast",
+			Messages: []openai.Message{{Role: "user", Content: openai.StringContent("hi")}},
+			Extra:    map[string]json.RawMessage{"response_format": json.RawMessage(`{"type":"json_object"}`)},
+		},
+		{
+			Model: "smart-fast",
+			Messages: []openai.Message{{
+				Role:    "user",
+				Content: openai.MessageContent{Raw: json.RawMessage(`[{"type":"text","text":"Describe"},{"type":"image_url","image_url":{"url":"https://example.com/a.png"}}]`)},
+			}},
+		},
+		{
+			Model: "smart-fast",
+			Messages: []openai.Message{{
+				Role:      "assistant",
+				Content:   openai.StringContent(""),
+				ToolCalls: json.RawMessage(`[{"id":"call_1","type":"function"}]`),
+			}},
+		},
+	}
+	for i, req := range nonCacheable {
+		if eligible, _ := IsRequestEligible(req, nil, 0.2); eligible {
+			t.Fatalf("case %d: expected cache bypass (eligible=false), got eligible=true", i)
+		}
+	}
+
+	// 2. Different max_tokens and stop sequences must produce distinct messagesHash values.
+	max10, max100 := 10, 100
+	reqA := &openai.ChatCompletionRequest{
+		Model:     "smart-fast",
+		MaxTokens: &max10,
+		Messages:  []openai.Message{{Role: "user", Content: openai.StringContent("Count")}},
+	}
+	reqB := &openai.ChatCompletionRequest{
+		Model:     "smart-fast",
+		MaxTokens: &max100,
+		Messages:  []openai.Message{{Role: "user", Content: openai.StringContent("Count")}},
+	}
+	reqC := &openai.ChatCompletionRequest{
+		Model:     "smart-fast",
+		MaxTokens: &max10,
+		Stop:      openai.StopSequences{"\n"},
+		Messages:  []openai.Message{{Role: "user", Content: openai.StringContent("Count")}},
+	}
+	_, hA, _ := CanonicalizeRequest(reqA)
+	_, hB, _ := CanonicalizeRequest(reqB)
+	_, hC, _ := CanonicalizeRequest(reqC)
+	if hA == hB || hA == hC {
+		t.Fatalf("expected distinct hashes for different max_tokens/stop: hA=%s hB=%s hC=%s", hA, hB, hC)
+	}
+}

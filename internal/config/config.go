@@ -2,6 +2,8 @@ package config
 
 import (
 	"bytes"
+	"crypto/sha256"
+	"crypto/subtle"
 	"errors"
 	"fmt"
 	"os"
@@ -604,6 +606,9 @@ func (c *Config) Validate() error {
 	if c.RateLimit.Enabled && strings.TrimSpace(c.Redis.Addr) == "" {
 		errs = append(errs, errors.New("redis.addr must be set when rate_limit.enabled is true"))
 	}
+	if c.Guardrails.Enabled && c.Guardrails.Budget.Enabled && strings.TrimSpace(c.Redis.Addr) == "" {
+		errs = append(errs, errors.New("redis.addr must be set when guardrails.enabled and guardrails.budget.enabled are true"))
+	}
 
 	if c.Cache.SimilarityThreshold <= 0 || c.Cache.SimilarityThreshold > 1 {
 		errs = append(errs, fmt.Errorf("cache.similarity_threshold must be in (0, 1], got %v", c.Cache.SimilarityThreshold))
@@ -750,12 +755,23 @@ func (c *Config) Validate() error {
 	return errors.Join(errs...)
 }
 
-// FindTenantByAPIKey returns the matching tenant if found.
+// FindTenantByAPIKey returns the matching tenant if found using fixed-length constant-time comparison.
 func (c *Config) FindTenantByAPIKey(apiKey string) (TenantConfig, bool) {
+	if apiKey == "" {
+		return TenantConfig{}, false
+	}
+	want := sha256.Sum256([]byte(apiKey))
+	var matched TenantConfig
+	found := false
 	for _, t := range c.Tenants {
-		if t.APIKey == apiKey {
-			return t, true
+		if t.APIKey == "" {
+			continue
+		}
+		got := sha256.Sum256([]byte(t.APIKey))
+		if subtle.ConstantTimeCompare(want[:], got[:]) == 1 {
+			matched = t
+			found = true
 		}
 	}
-	return TenantConfig{}, false
+	return matched, found
 }

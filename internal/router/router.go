@@ -160,7 +160,7 @@ func (r *Router) ChatCompletion(ctx context.Context, req *openai.ChatCompletionR
 
 		attempted++
 		attemptStart := time.Now()
-		res, retryable, err := r.attemptCompletion(ctx, prov, cb, target, req, isProbe)
+		res, retryable, err := r.attemptCompletion(ctx, prov, cb, target, req, isProbe, false)
 		totalUpstream += time.Since(attemptStart)
 		if err == nil {
 			res.FailoverCount = failoverCount
@@ -193,9 +193,11 @@ func (r *Router) ChatCompletion(ctx context.Context, req *openai.ChatCompletionR
 		target := r.leastRecentlyFailed(skipped)
 		if prov, exists := r.providers[target.Provider]; exists {
 			cb := r.breakers[target.Provider]
-			res, _, err := r.attemptCompletion(ctx, prov, cb, target, req, true)
+			attemptStart := time.Now()
+			res, _, err := r.attemptCompletion(ctx, prov, cb, target, req, true, true)
 			if err == nil {
 				res.FailoverCount = 0
+				res.UpstreamDuration = time.Since(attemptStart)
 				return res, nil
 			}
 			return nil, err
@@ -215,6 +217,7 @@ func (r *Router) attemptCompletion(
 	target config.RouteTarget,
 	req *openai.ChatCompletionRequest,
 	isProbe bool,
+	forcedProbe bool,
 ) (*CompletionResult, bool, error) {
 	timeout := r.timeouts[target.Provider]
 	attemptCtx := parentCtx
@@ -233,22 +236,26 @@ func (r *Router) attemptCompletion(
 
 	if err != nil {
 		if parentCtx.Err() != nil {
-			if isProbe {
+			if isProbe && !forcedProbe {
 				cb.CancelProbe()
 			}
 			return nil, false, parentCtx.Err()
 		}
 		if isRetryableError(err) {
-			cb.RecordFailure(elapsed, isProbe)
+			cb.RecordFailure(elapsed, isProbe && !forcedProbe)
 			return nil, true, err
 		}
-		if isProbe {
+		if isProbe && !forcedProbe {
 			cb.CancelProbe()
 		}
 		return nil, false, err
 	}
 
-	cb.RecordSuccess(elapsed, isProbe)
+	if forcedProbe {
+		cb.RecordForcedProbeSuccess(elapsed)
+	} else {
+		cb.RecordSuccess(elapsed, isProbe)
+	}
 	return &CompletionResult{
 		Response: resp,
 		Provider: prov.Name(),
@@ -292,7 +299,7 @@ func (r *Router) ChatCompletionStream(ctx context.Context, req *openai.ChatCompl
 
 		attempted++
 		attemptStart := time.Now()
-		res, retryable, err := r.attemptStream(ctx, prov, cb, target, req, isProbe)
+		res, retryable, err := r.attemptStream(ctx, prov, cb, target, req, isProbe, false)
 		totalUpstream += time.Since(attemptStart)
 		if err == nil {
 			res.FailoverCount = failoverCount
@@ -324,9 +331,11 @@ func (r *Router) ChatCompletionStream(ctx context.Context, req *openai.ChatCompl
 		target := r.leastRecentlyFailed(skipped)
 		if prov, exists := r.providers[target.Provider]; exists {
 			cb := r.breakers[target.Provider]
-			res, _, err := r.attemptStream(ctx, prov, cb, target, req, true)
+			attemptStart := time.Now()
+			res, _, err := r.attemptStream(ctx, prov, cb, target, req, true, true)
 			if err == nil {
 				res.FailoverCount = 0
+				res.UpstreamDuration = time.Since(attemptStart)
 				return res, nil
 			}
 			return nil, err
@@ -346,6 +355,7 @@ func (r *Router) attemptStream(
 	target config.RouteTarget,
 	req *openai.ChatCompletionRequest,
 	isProbe bool,
+	forcedProbe bool,
 ) (*StreamResult, bool, error) {
 	attemptCtx, cancelAttempt := context.WithCancel(parentCtx)
 
@@ -390,20 +400,20 @@ func (r *Router) attemptStream(
 		elapsed := r.clock.Now().Sub(start)
 
 		if parentCtx.Err() != nil {
-			if isProbe {
+			if isProbe && !forcedProbe {
 				cb.CancelProbe()
 			}
 			return nil, false, parentCtx.Err()
 		}
 		if isTimedOut() {
-			cb.RecordFailure(elapsed, isProbe)
+			cb.RecordFailure(elapsed, isProbe && !forcedProbe)
 			return nil, true, fmt.Errorf("provider %s: %w (%s)", prov.Name(), ErrTTFTTimeout, target.TTFTTimeout)
 		}
 		if isRetryableError(err) {
-			cb.RecordFailure(elapsed, isProbe)
+			cb.RecordFailure(elapsed, isProbe && !forcedProbe)
 			return nil, true, err
 		}
-		if isProbe {
+		if isProbe && !forcedProbe {
 			cb.CancelProbe()
 		}
 		return nil, false, err
@@ -421,20 +431,20 @@ func (r *Router) attemptStream(
 			elapsed := r.clock.Now().Sub(start)
 
 			if parentCtx.Err() != nil {
-				if isProbe {
+				if isProbe && !forcedProbe {
 					cb.CancelProbe()
 				}
 				return nil, false, parentCtx.Err()
 			}
 			if isTimedOut() {
-				cb.RecordFailure(elapsed, isProbe)
+				cb.RecordFailure(elapsed, isProbe && !forcedProbe)
 				return nil, true, fmt.Errorf("provider %s: %w (%s)", prov.Name(), ErrTTFTTimeout, target.TTFTTimeout)
 			}
 			if errors.Is(recvErr, io.EOF) {
-				cb.RecordFailure(elapsed, isProbe)
+				cb.RecordFailure(elapsed, isProbe && !forcedProbe)
 				return nil, true, fmt.Errorf("provider %s closed stream before emitting first token", prov.Name())
 			}
-			cb.RecordFailure(elapsed, isProbe)
+			cb.RecordFailure(elapsed, isProbe && !forcedProbe)
 			return nil, true, recvErr
 		}
 
@@ -447,7 +457,7 @@ func (r *Router) attemptStream(
 				_ = stream.Close()
 				cancelAttempt()
 				elapsed := r.clock.Now().Sub(start)
-				cb.RecordFailure(elapsed, isProbe)
+				cb.RecordFailure(elapsed, isProbe && !forcedProbe)
 				return nil, true, fmt.Errorf("provider %s: %w (%s)", prov.Name(), ErrTTFTTimeout, target.TTFTTimeout)
 			}
 			gotFirstTok = true
@@ -455,7 +465,11 @@ func (r *Router) attemptStream(
 			stopTimer()
 
 			ttft := r.clock.Now().Sub(start)
-			cb.RecordSuccess(ttft, isProbe)
+			if forcedProbe {
+				cb.RecordForcedProbeSuccess(ttft)
+			} else {
+				cb.RecordSuccess(ttft, isProbe)
+			}
 
 			return &StreamResult{
 				Stream: &bufferedStreamReader{

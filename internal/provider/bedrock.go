@@ -171,7 +171,7 @@ func (p *BedrockProvider) ChatCompletion(ctx context.Context, req *openai.ChatCo
 	if err != nil {
 		return nil, fmt.Errorf("provider %s request failed: %w", p.name, err)
 	}
-	defer resp.Body.Close()
+	defer drainAndClose(resp.Body)
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		errBody, _ := io.ReadAll(io.LimitReader(resp.Body, maxDrainBytes))
@@ -423,6 +423,9 @@ func (s *bedrockStreamReader) Close() error {
 	return closeErr
 }
 
+// maxEventStreamFrameBytes caps AWS EventStream frame allocations (matching AWS's 16 MiB limit).
+const maxEventStreamFrameBytes = 16 << 20
+
 // readAWSEventStreamFrame decodes a single AWS EventStream binary message:
 // [total_length:4][headers_length:4][prelude_crc:4][headers:headers_length][payload:...][message_crc:4].
 func readAWSEventStreamFrame(r io.Reader) (map[string]string, []byte, error) {
@@ -432,7 +435,7 @@ func readAWSEventStreamFrame(r io.Reader) (map[string]string, []byte, error) {
 	}
 	totalLen := binary.BigEndian.Uint32(prelude[0:4])
 	headersLen := binary.BigEndian.Uint32(prelude[4:8])
-	if totalLen < 16 || headersLen > totalLen-16 {
+	if totalLen < 16 || totalLen > maxEventStreamFrameBytes || headersLen > totalLen-16 {
 		return nil, nil, fmt.Errorf("invalid aws eventstream frame lengths: total=%d headers=%d", totalLen, headersLen)
 	}
 
@@ -538,10 +541,7 @@ func (p *BedrockProvider) signRequest(req *http.Request, body []byte, now time.T
 	}
 	signedHeaders := strings.Join(headerKeys, ";")
 
-	canonicalURI := req.URL.EscapedPath()
-	if canonicalURI == "" {
-		canonicalURI = "/"
-	}
+	canonicalURI := sigV4CanonicalURI(req.URL.EscapedPath())
 	canonicalReq := strings.Join([]string{
 		req.Method,
 		canonicalURI,
@@ -568,6 +568,28 @@ func (p *BedrockProvider) signRequest(req *http.Request, body []byte, now time.T
 	authHeader := fmt.Sprintf("AWS4-HMAC-SHA256 Credential=%s/%s, SignedHeaders=%s, Signature=%s",
 		p.cfg.AWSAccessKeyID, credentialScope, signedHeaders, signature)
 	req.Header.Set("Authorization", authHeader)
+}
+
+// sigV4CanonicalURI double-encodes URI path segments per AWS SigV4 rules for non-S3 services
+// (e.g., bedrock model IDs containing ':' encoded as '%3A' become '%253A' in the canonical request).
+func sigV4CanonicalURI(escapedPath string) string {
+	if escapedPath == "" {
+		return "/"
+	}
+	const hexUpper = "0123456789ABCDEF"
+	var sb strings.Builder
+	sb.Grow(len(escapedPath) + 8)
+	for i := 0; i < len(escapedPath); i++ {
+		c := escapedPath[i]
+		if c == '/' || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.' || c == '~' {
+			sb.WriteByte(c)
+		} else {
+			sb.WriteByte('%')
+			sb.WriteByte(hexUpper[c>>4])
+			sb.WriteByte(hexUpper[c&0x0F])
+		}
+	}
+	return sb.String()
 }
 
 func sha256Hex(b []byte) string {

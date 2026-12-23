@@ -210,3 +210,21 @@ func encodeTestAWSEventFrame(eventType, jsonPayload string) []byte {
 	_ = binary.Write(&frame, binary.BigEndian, uint32(0)) // message crc
 	return frame.Bytes()
 }
+
+func TestBedrockEventStreamFrameSizeCapAndSigV4DoubleEncode(t *testing.T) {
+	// 1. S12: Frame exceeding maxEventStreamFrameBytes must be rejected without allocating.
+	var huge bytes.Buffer
+	_ = binary.Write(&huge, binary.BigEndian, uint32(maxEventStreamFrameBytes+1))
+	_ = binary.Write(&huge, binary.BigEndian, uint32(0))
+	_ = binary.Write(&huge, binary.BigEndian, uint32(0))
+	if _, _, err := readAWSEventStreamFrame(&huge); err == nil {
+		t.Fatal("expected error for oversized AWS EventStream frame")
+	}
+
+	// 2. S13: SigV4 canonical URI must double-encode ':' (%3A -> %253A) for Bedrock model IDs.
+	got := sigV4CanonicalURI("/model/anthropic.claude-3-5-haiku-20241022-v1%3A0/converse")
+	want := "/model/anthropic.claude-3-5-haiku-20241022-v1%253A0/converse"
+	if got != want {
+		t.Fatalf("sigV4CanonicalURI mismatch:\ngot:  %s\nwant: %s", got, want)
+	}
+}

@@ -2,6 +2,7 @@ package guardrails
 
 import (
 	"context"
+	"encoding/json"
 	"strings"
 	"testing"
 
@@ -253,5 +254,256 @@ func TestBudgetGuardAtomicSpendAndSoftAlert(t *testing.T) {
 	dDown, err := bgOpen.Check(ctx, tenant)
 	if err != nil || !dDown.Allowed || !dDown.FailedOpen || bgOpen.FailOpenCount() != 1 {
 		t.Fatalf("expected fail-open when Redis down, got %+v err=%v count=%d", dDown, err, bgOpen.FailOpenCount())
+	}
+}
+
+func TestStreamFilterNoSuffixLeakPEMBodyAndSingleAudit(t *testing.T) {
+	// 1. Variable-length secret/email split across chunks must not leak trailing suffixes under redact.
+	engRedact, err := NewEngine(config.GuardrailsConfig{
+		Enabled:            true,
+		OutputStreamWindow: 16,
+		PII: config.PIIGuardrailConfig{
+			Enabled:      boolPtr(true),
+			Action:       "redact",
+			SecretAction: "redact",
+			ScanOutput:   boolPtr(true),
+		},
+		PromptInjection: config.InjectionGuardConfig{Enabled: boolPtr(false)},
+	})
+	if err != nil {
+		t.Fatalf("NewEngine redact failed: %v", err)
+	}
+
+	sfKey := engRedact.NewStreamFilter()
+	var outKey strings.Builder
+	for _, c := range []string{
+		"Use key sk-proj-12345678901234567890",
+		"TRAILING_SECRET_BYTES and email alice@acme.co",
+		"m for support.",
+	} {
+		emit, blocked := sfKey.Push(context.Background(), c)
+		if blocked {
+			t.Fatalf("unexpected block in redact mode")
+		}
+		outKey.WriteString(emit)
+	}
+	tail, blocked := sfKey.Flush(context.Background())
+	if blocked {
+		t.Fatalf("unexpected block on flush")
+	}
+	outKey.WriteString(tail)
+	gotKey := outKey.String()
+	if strings.Contains(gotKey, "TRAILING_SECRET_BYTES") || strings.Contains(gotKey, "alice@acme.com") || strings.Contains(gotKey, "]m ") {
+		t.Fatalf("variable-length secret/email leaked suffix: %q", gotKey)
+	}
+	if !strings.Contains(gotKey, "[REDACTED_API_KEY_1]") || !strings.Contains(gotKey, "[REDACTED_EMAIL_1]") {
+		t.Fatalf("expected full redaction placeholders, got: %q", gotKey)
+	}
+
+	// 1b. Multi-part TLD split right after '.' (user1234@example.co. + uk) must not leak ".uk".
+	sfTLD := engRedact.NewStreamFilter()
+	var outTLD strings.Builder
+	for _, c := range []string{"user1234@example.co.", "uk is the contact address."} {
+		emit, blocked := sfTLD.Push(context.Background(), c)
+		if blocked {
+			t.Fatalf("unexpected block in TLD redact test")
+		}
+		outTLD.WriteString(emit)
+	}
+	tldTail, blocked := sfTLD.Flush(context.Background())
+	if blocked {
+		t.Fatalf("unexpected block on TLD flush")
+	}
+	outTLD.WriteString(tldTail)
+	gotTLD := outTLD.String()
+	if strings.Contains(gotTLD, ".uk") || strings.Contains(gotTLD, "user1234@example") {
+		t.Fatalf("multi-part TLD email leaked suffix: %q", gotTLD)
+	}
+	if !strings.Contains(gotTLD, "[REDACTED_EMAIL_1]") {
+		t.Fatalf("expected [REDACTED_EMAIL_1] for multi-part TLD email, got: %q", gotTLD)
+	}
+
+	// 2. Multi-chunk PEM private key under secret_action: redact must not leak subsequent body lines.
+	sfPEM := engRedact.NewStreamFilter()
+	var outPEM strings.Builder
+	for _, c := range []string{
+		"Header:\n-----BEGIN RSA PRIVATE KEY-----\n",
+		"MIIEowIBAAKCAQEAnSuperSecretLine1\n",
+		"MIIEowIBAAKCAQEAnSuperSecretLine2\n",
+		"-----END RSA PRIVATE KEY-----\nFooter text after key.",
+	} {
+		emit, blocked := sfPEM.Push(context.Background(), c)
+		if blocked {
+			t.Fatalf("unexpected block in PEM redact mode")
+		}
+		outPEM.WriteString(emit)
+	}
+	pemTail, blocked := sfPEM.Flush(context.Background())
+	if blocked {
+		t.Fatalf("unexpected block on PEM flush")
+	}
+	outPEM.WriteString(pemTail)
+	gotPEM := outPEM.String()
+	if strings.Contains(gotPEM, "SuperSecretLine1") || strings.Contains(gotPEM, "SuperSecretLine2") {
+		t.Fatalf("PEM private key body leaked across chunks: %q", gotPEM)
+	}
+	if !strings.Contains(gotPEM, "[REDACTED_PRIVATE_KEY_1]") || !strings.Contains(gotPEM, "Footer text after key.") {
+		t.Fatalf("expected PEM redacted and footer preserved, got: %q", gotPEM)
+	}
+
+	// 3. Audit mode must record each match once rather than multiplying on every chunk.
+	engAudit, err := NewEngine(config.GuardrailsConfig{
+		Enabled:            true,
+		OutputStreamWindow: 32,
+		PII: config.PIIGuardrailConfig{
+			Enabled:      boolPtr(true),
+			Action:       "audit",
+			SecretAction: "audit",
+			ScanOutput:   boolPtr(true),
+		},
+		PromptInjection: config.InjectionGuardConfig{Enabled: boolPtr(false)},
+	})
+	if err != nil {
+		t.Fatalf("NewEngine audit failed: %v", err)
+	}
+	sfAudit := engAudit.NewStreamFilter()
+	for _, c := range []string{
+		"Contact alice@acme.io ",
+		"chunk1 ", "chunk2 ", "chunk3 ", "chunk4 ", "chunk5 ", "chunk6 ", "chunk7 ", "chunk8 ",
+	} {
+		if _, blocked := sfAudit.Push(context.Background(), c); blocked {
+			t.Fatalf("unexpected block in audit mode")
+		}
+	}
+	if _, blocked := sfAudit.Flush(context.Background()); blocked {
+		t.Fatalf("unexpected block on audit flush")
+	}
+	if gotCount := len(sfAudit.Result().Findings); gotCount != 1 {
+		t.Fatalf("expected exactly 1 audit finding, got %d: %+v", gotCount, sfAudit.Result().Findings)
+	}
+}
+
+func TestDLPCreditCardWithAdjacentExpiryAndCVV(t *testing.T) {
+	scanner := NewDLPScanner(ActionRedact, ActionBlock)
+
+	input := "Card A: 4111-1111-1111-1111 05/28 and Card B: 4111-1111-1111-1111 123; order 4111-1111-1111-1112 99"
+	out, res := scanner.Scan(input, DirectionInput)
+	if res.Blocked || !res.Redacted {
+		t.Fatalf("expected redaction, got %+v", res)
+	}
+	if strings.Contains(out, "4111-1111-1111-1111") {
+		t.Fatalf("credit card with adjacent expiry/CVV leaked: %q", out)
+	}
+	if !strings.Contains(out, "05/28") || !strings.Contains(out, "123") {
+		t.Fatalf("expected expiry/CVV preserved after card redaction: %q", out)
+	}
+	if !strings.Contains(out, "4111-1111-1111-1112") {
+		t.Fatalf("non-Luhn order ID was falsely redacted: %q", out)
+	}
+}
+
+func TestEvaluateOutputResponseScansAllChoices(t *testing.T) {
+	eng, err := NewEngine(config.GuardrailsConfig{
+		Enabled: true,
+		PII: config.PIIGuardrailConfig{
+			Enabled:      boolPtr(true),
+			Action:       "redact",
+			SecretAction: "block",
+			ScanOutput:   boolPtr(true),
+		},
+		PromptInjection: config.InjectionGuardConfig{Enabled: boolPtr(false)},
+	})
+	if err != nil {
+		t.Fatalf("NewEngine failed: %v", err)
+	}
+
+	resp := &openai.ChatCompletionResponse{
+		Choices: []openai.Choice{
+			{Index: 0, Message: openai.Message{Role: "assistant", Content: openai.StringContent("Key AKIAIOSFODNN7EXAMPLE")}},
+			{Index: 1, Message: openai.Message{Role: "assistant", Content: openai.StringContent("Email leak@corp.io")}},
+		},
+	}
+	out, res := eng.EvaluateOutputResponse(context.Background(), resp)
+	if !res.Blocked {
+		t.Fatalf("expected choice 0 block")
+	}
+	if out.Choices[0].Message.Content.Text() != "" || *out.Choices[0].FinishReason != "content_filter" {
+		t.Fatalf("expected choice 0 cleared to content_filter, got %+v", out.Choices[0])
+	}
+	if strings.Contains(out.Choices[1].Message.Content.Text(), "leak@corp.io") {
+		t.Fatalf("choice 1 was left unscanned after choice 0 blocked: %q", out.Choices[1].Message.Content.Text())
+	}
+}
+
+func TestMaxOutputTokensCeilingEnforcement(t *testing.T) {
+	eng, err := NewEngine(config.GuardrailsConfig{
+		Enabled:         true,
+		MaxOutputTokens: 1000,
+		PII:             config.PIIGuardrailConfig{Enabled: boolPtr(false)},
+		PromptInjection: config.InjectionGuardConfig{Enabled: boolPtr(false)},
+	})
+	if err != nil {
+		t.Fatalf("NewEngine failed: %v", err)
+	}
+
+	// 1. Omitting both max_tokens and max_completion_tokens must enforce ceiling explicitly.
+	reqOmitted := &openai.ChatCompletionRequest{
+		Model:    "smart-fast",
+		Messages: []openai.Message{{Role: "user", Content: openai.StringContent("Hello")}},
+	}
+	outReq, res := eng.EvaluateInput(context.Background(), reqOmitted, 256)
+	if res.Blocked {
+		t.Fatalf("unexpected block: %+v", res)
+	}
+	if outReq.MaxTokens == nil || *outReq.MaxTokens != 256 {
+		t.Fatalf("expected injected MaxTokens=256 ceiling, got %v", outReq.MaxTokens)
+	}
+
+	// 2. Setting max_completion_tokens=100 AND max_tokens=99999 must be blocked.
+	small, huge := 100, 99999
+	reqBypass := &openai.ChatCompletionRequest{
+		Model:               "smart-fast",
+		MaxCompletionTokens: &small,
+		MaxTokens:           &huge,
+		Messages:            []openai.Message{{Role: "user", Content: openai.StringContent("Hello")}},
+	}
+	_, resBypass := eng.EvaluateInput(context.Background(), reqBypass, 256)
+	if !resBypass.Blocked {
+		t.Fatalf("expected mixed max_tokens=99999 bypass to be blocked, got %+v", resBypass)
+	}
+}
+
+func TestMultimodalInputRedactionPreservesImagePart(t *testing.T) {
+	eng, err := NewEngine(config.GuardrailsConfig{
+		Enabled: true,
+		PII: config.PIIGuardrailConfig{
+			Enabled:      boolPtr(true),
+			Action:       "redact",
+			SecretAction: "block",
+		},
+		PromptInjection: config.InjectionGuardConfig{Enabled: boolPtr(false)},
+	})
+	if err != nil {
+		t.Fatalf("NewEngine failed: %v", err)
+	}
+
+	rawParts := json.RawMessage(`[{"type":"text","text":"Contact alice@acme.io about this image"},{"type":"image_url","image_url":{"url":"https://example.com/chart.png"}}]`)
+	req := &openai.ChatCompletionRequest{
+		Model: "smart-fast",
+		Messages: []openai.Message{
+			{Role: "user", Content: openai.MessageContent{Raw: rawParts}},
+		},
+	}
+
+	outReq, res := eng.EvaluateInput(context.Background(), req, 0)
+	if res.Blocked || !res.Redacted {
+		t.Fatalf("expected multimodal redaction, got %+v", res)
+	}
+	gotRaw := string(outReq.Messages[0].Content.Raw)
+	if strings.Contains(gotRaw, "alice@acme.io") {
+		t.Fatalf("email leaked in multimodal content: %s", gotRaw)
+	}
+	if !strings.Contains(gotRaw, `"image_url"`) || !strings.Contains(gotRaw, `https://example.com/chart.png`) {
+		t.Fatalf("image_url part was destroyed by redaction: %s", gotRaw)
 	}
 }

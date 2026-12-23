@@ -230,8 +230,33 @@ func (cb *CircuitBreaker) RecordSuccess(ttft time.Duration, isProbe bool) {
 		}
 
 	case StateOpen:
-		// Forced probe (when all providers in a chain were OPEN) succeeded cleanly.
-		if isProbe && !isSlow {
+		// Ignore stale HALF_OPEN probes completing after a sibling probe already re-opened
+		// the circuit; explicit all-OPEN fallback probes call RecordForcedProbeSuccess.
+
+	case StateClosed:
+		cb.evaluateTripLocked(now)
+	}
+}
+
+// RecordForcedProbeSuccess records a successful all-OPEN fallback probe (used when every
+// target in a route chain was OPEN and the router probed the least-recently-failed provider).
+func (cb *CircuitBreaker) RecordForcedProbeSuccess(ttft time.Duration) {
+	cb.mu.Lock()
+	defer cb.mu.Unlock()
+
+	now := cb.clock.Now()
+	isSlow := cb.cfg.TTFTSLO > 0 && ttft > cb.cfg.TTFTSLO
+
+	b := cb.currentBucketLocked(now)
+	b.total++
+	if isSlow {
+		b.slow++
+	}
+	b.addTTFT(ttft)
+
+	switch cb.state {
+	case StateOpen:
+		if !isSlow {
 			if cb.cfg.ProbeRequests <= 1 {
 				cb.resetBucketsLocked()
 				cb.halfOpenInFlight = 0
@@ -243,7 +268,22 @@ func (cb *CircuitBreaker) RecordSuccess(ttft time.Duration, isProbe bool) {
 				cb.transitionLocked(StateHalfOpen)
 			}
 		}
-
+	case StateHalfOpen:
+		if isSlow {
+			cb.lastFailureAt = now
+			cb.openedAt = now
+			cb.halfOpenInFlight = 0
+			cb.halfOpenSuccesses = 0
+			cb.transitionLocked(StateOpen)
+			return
+		}
+		cb.halfOpenSuccesses++
+		if cb.halfOpenSuccesses >= cb.cfg.ProbeRequests {
+			cb.resetBucketsLocked()
+			cb.halfOpenInFlight = 0
+			cb.halfOpenSuccesses = 0
+			cb.transitionLocked(StateClosed)
+		}
 	case StateClosed:
 		cb.evaluateTripLocked(now)
 	}

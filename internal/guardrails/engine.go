@@ -1,7 +1,9 @@
 package guardrails
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
 	"regexp"
 
@@ -123,10 +125,22 @@ func (e *Engine) EvaluateInput(ctx context.Context, req *openai.ChatCompletionRe
 		maxOut = tenantMaxOutput
 	}
 	if maxOut > 0 {
-		if reqMax, ok := req.EffectiveMaxTokens(); ok && reqMax > maxOut {
+		if req.MaxTokens != nil && *req.MaxTokens > maxOut {
 			agg.Blocked = true
 			agg.CacheTainted = true
-			agg.BlockReason = fmt.Sprintf("requested max_tokens exceeds policy ceiling (%d > %d)", reqMax, maxOut)
+			agg.BlockReason = fmt.Sprintf("requested max_tokens exceeds policy ceiling (%d > %d)", *req.MaxTokens, maxOut)
+			agg.Findings = append(agg.Findings, Finding{
+				Rule:      "max_output_tokens",
+				Category:  "bounds",
+				Direction: DirectionInput,
+				Action:    ActionBlock,
+			})
+			return req, agg
+		}
+		if req.MaxCompletionTokens != nil && *req.MaxCompletionTokens > maxOut {
+			agg.Blocked = true
+			agg.CacheTainted = true
+			agg.BlockReason = fmt.Sprintf("requested max_completion_tokens exceeds policy ceiling (%d > %d)", *req.MaxCompletionTokens, maxOut)
 			agg.Findings = append(agg.Findings, Finding{
 				Rule:      "max_output_tokens",
 				Category:  "bounds",
@@ -146,6 +160,18 @@ func (e *Engine) EvaluateInput(ctx context.Context, req *openai.ChatCompletionRe
 		}
 	}
 
+	// If a policy ceiling is configured and the caller omitted both output-token limits,
+	// enforce the ceiling explicitly so upstreams cannot apply a higher provider default.
+	if maxOut > 0 {
+		hasMaxTok := req.MaxTokens != nil && *req.MaxTokens > 0
+		hasMaxComp := req.MaxCompletionTokens != nil && *req.MaxCompletionTokens > 0
+		if !hasMaxTok && !hasMaxComp {
+			ensureClone()
+			capVal := maxOut
+			outReq.MaxTokens = &capVal
+		}
+	}
+
 	// 2. Scan each message: prompt injection (non-system only), DLP (all messages), denylist (non-system).
 	for i := range req.Messages {
 		msg := req.Messages[i]
@@ -161,6 +187,20 @@ func (e *Engine) EvaluateInput(ctx context.Context, req *openai.ChatCompletionRe
 			if agg.Blocked {
 				return req, agg
 			}
+		}
+
+		trimmedRaw := bytes.TrimSpace(msg.Content.Raw)
+		if len(trimmedRaw) > 0 && trimmedRaw[0] == '[' {
+			updatedRaw, partChanged, partRes := e.scanMultimodalContent(trimmedRaw, isSystem)
+			mergeEval(&agg, partRes)
+			if agg.Blocked {
+				return req, agg
+			}
+			if partChanged {
+				ensureClone()
+				outReq.Messages[i].Content = openai.MessageContent{Raw: updatedRaw}
+			}
+			continue
 		}
 
 		updatedText := text
@@ -267,13 +307,119 @@ func (e *Engine) EvaluateOutputResponse(ctx context.Context, resp *openai.ChatCo
 		if res.Blocked {
 			resp.Choices[i].Message.Content = openai.StringContent("")
 			resp.Choices[i].FinishReason = openai.StringPtr("content_filter")
-			return resp, agg
+			continue
 		}
 		if updated != text {
 			resp.Choices[i].Message.Content = openai.StringContent(updated)
 		}
 	}
 	return resp, agg
+}
+
+func (e *Engine) hasBlockingOutputPolicy() bool {
+	if e == nil || !e.cfg.Enabled {
+		return false
+	}
+	if e.dlp != nil && e.cfg.PII.ShouldScanOutput() {
+		if e.dlp.piiAction == ActionBlock || e.dlp.secretAction == ActionBlock {
+			return true
+		}
+	}
+	if len(e.denylist) > 0 && e.denyAction == ActionBlock {
+		return true
+	}
+	return len(e.outputPlugins) > 0
+}
+
+func (e *Engine) outputMatchSpans(text string) [][2]int {
+	if e == nil || !e.cfg.Enabled || text == "" {
+		return nil
+	}
+	var spans [][2]int
+	if e.dlp != nil && e.cfg.PII.ShouldScanOutput() {
+		spans = append(spans, e.dlp.candidateSpans(text)...)
+	}
+	for _, re := range e.denylist {
+		for _, loc := range re.FindAllStringIndex(text, -1) {
+			spans = append(spans, [2]int{loc[0], loc[1]})
+		}
+	}
+	return spans
+}
+
+func (e *Engine) scanMultimodalContent(raw []byte, isSystem bool) (json.RawMessage, bool, EvalResult) {
+	var parts []map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &parts); err != nil {
+		// Fallback to plain-text scan if content array is non-standard.
+		text := openai.MessageContent{Raw: raw}.Text()
+		updated := text
+		var agg EvalResult
+		if e.dlp != nil {
+			var r EvalResult
+			updated, r = e.dlp.Scan(updated, DirectionInput)
+			mergeEval(&agg, r)
+			if agg.Blocked {
+				return raw, false, agg
+			}
+		}
+		if !isSystem && len(e.denylist) > 0 {
+			var r EvalResult
+			updated, r = e.scanDenylist(updated, DirectionInput)
+			mergeEval(&agg, r)
+			if agg.Blocked {
+				return raw, false, agg
+			}
+		}
+		if updated != text {
+			return openai.StringContent(updated).Raw, true, agg
+		}
+		return raw, false, agg
+	}
+
+	var agg EvalResult
+	changed := false
+	for i := range parts {
+		textRaw, ok := parts[i]["text"]
+		if !ok {
+			continue
+		}
+		var text string
+		if err := json.Unmarshal(textRaw, &text); err != nil || text == "" {
+			continue
+		}
+		updated := text
+		if e.dlp != nil {
+			var dlpRes EvalResult
+			updated, dlpRes = e.dlp.Scan(updated, DirectionInput)
+			mergeEval(&agg, dlpRes)
+			if agg.Blocked {
+				return raw, false, agg
+			}
+		}
+		if !isSystem && len(e.denylist) > 0 {
+			var denyRes EvalResult
+			updated, denyRes = e.scanDenylist(updated, DirectionInput)
+			mergeEval(&agg, denyRes)
+			if agg.Blocked {
+				return raw, false, agg
+			}
+		}
+		if updated != text {
+			encoded, err := json.Marshal(updated)
+			if err == nil {
+				parts[i]["text"] = encoded
+				changed = true
+			}
+		}
+	}
+	if !changed {
+		return raw, false, agg
+	}
+	marshaled, err := json.Marshal(parts)
+	if err != nil {
+		return raw, false, agg
+	}
+	return marshaled, true, agg
 }
 
 func (e *Engine) scanDenylist(text string, dir Direction) (string, EvalResult) {

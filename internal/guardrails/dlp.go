@@ -6,13 +6,19 @@ import (
 	"strings"
 )
 
+var (
+	pemBeginRe = regexp.MustCompile(`-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----`)
+	pemEndRe   = regexp.MustCompile(`-----END [A-Z0-9 ]*PRIVATE KEY-----`)
+)
+
 type dlpRule struct {
-	name        string
-	category    string
-	placeholder string
-	isSecret    bool
-	pattern     *regexp.Regexp
-	validator   func(match string) bool
+	name         string
+	category     string
+	placeholder  string
+	isSecret     bool
+	pattern      *regexp.Regexp
+	validator    func(match string) bool
+	spanResolver func(match string) (start, end int, ok bool)
 }
 
 var defaultDLPRules = []dlpRule{
@@ -55,12 +61,12 @@ var defaultDLPRules = []dlpRule{
 
 	// High-precision PII
 	{
-		name:        "pii_credit_card",
-		category:    "pii",
-		placeholder: "REDACTED_CREDIT_CARD",
-		isSecret:    false,
-		pattern:     regexp.MustCompile(`\b(?:\d[ -]*?){13,19}\b`),
-		validator:   validCreditCardLuhn,
+		name:         "pii_credit_card",
+		category:     "pii",
+		placeholder:  "REDACTED_CREDIT_CARD",
+		isSecret:     false,
+		pattern:      regexp.MustCompile(`\b(?:\d[ -]*?){13,19}\b`),
+		spanResolver: resolveCreditCardSpan,
 	},
 	{
 		name:        "pii_ssn",
@@ -131,15 +137,8 @@ func (s *DLPScanner) Scan(text string, dir Direction) (string, EvalResult) {
 			continue
 		}
 
-		// Filter candidates via validator (e.g., Luhn checksum for credit cards).
-		validSpans := make([][2]int, 0, len(matches))
-		for _, span := range matches {
-			candidate := out[span[0]:span[1]]
-			if rule.validator != nil && !rule.validator(candidate) {
-				continue
-			}
-			validSpans = append(validSpans, [2]int{span[0], span[1]})
-		}
+		// Filter/narrow candidates via spanResolver or validator (e.g., Luhn checksum for credit cards).
+		validSpans := s.validRuleSpans(rule, out, matches)
 		if len(validSpans) == 0 {
 			continue
 		}
@@ -179,6 +178,96 @@ func (s *DLPScanner) Scan(text string, dir Direction) (string, EvalResult) {
 	}
 
 	return out, res
+}
+
+func (s *DLPScanner) validRuleSpans(rule dlpRule, text string, matches [][]int) [][2]int {
+	validSpans := make([][2]int, 0, len(matches))
+	for _, span := range matches {
+		candidate := text[span[0]:span[1]]
+		if rule.spanResolver != nil {
+			subStart, subEnd, ok := rule.spanResolver(candidate)
+			if !ok {
+				continue
+			}
+			validSpans = append(validSpans, [2]int{span[0] + subStart, span[0] + subEnd})
+			continue
+		}
+		if rule.validator != nil && !rule.validator(candidate) {
+			continue
+		}
+		validSpans = append(validSpans, [2]int{span[0], span[1]})
+	}
+	return validSpans
+}
+
+// candidateSpans returns byte ranges of all DLP matches in text without mutating it.
+func (s *DLPScanner) candidateSpans(text string) [][2]int {
+	if s == nil || text == "" {
+		return nil
+	}
+	var spans [][2]int
+	for _, rule := range s.rules {
+		matches := rule.pattern.FindAllStringIndex(text, -1)
+		if len(matches) == 0 {
+			continue
+		}
+		spans = append(spans, s.validRuleSpans(rule, text, matches)...)
+	}
+	return spans
+}
+
+// resolveCreditCardSpan validates candidate directly with Luhn, and if an adjacent numeric
+// field (such as expiry "05/28" or CVV "123") caused the greedy regex to over-consume digits,
+// falls back to the longest Luhn-valid separator-delimited digit-group sub-span (13..19 digits).
+func resolveCreditCardSpan(candidate string) (int, int, bool) {
+	if validCreditCardLuhn(candidate) {
+		return 0, len(candidate), true
+	}
+
+	type group struct {
+		start  int
+		end    int
+		digits int
+	}
+	var groups []group
+	for i := 0; i < len(candidate); {
+		if candidate[i] < '0' || candidate[i] > '9' {
+			i++
+			continue
+		}
+		start := i
+		for i < len(candidate) && candidate[i] >= '0' && candidate[i] <= '9' {
+			i++
+		}
+		groups = append(groups, group{start: start, end: i, digits: i - start})
+	}
+	if len(groups) < 2 {
+		return 0, 0, false
+	}
+
+	bestStart, bestEnd, bestDigits := 0, 0, 0
+	for i := 0; i < len(groups); i++ {
+		dCount := 0
+		for j := i; j < len(groups); j++ {
+			dCount += groups[j].digits
+			if dCount > 19 {
+				break
+			}
+			if dCount < 13 || dCount <= bestDigits {
+				continue
+			}
+			sub := candidate[groups[i].start:groups[j].end]
+			if validCreditCardLuhn(sub) {
+				bestStart = groups[i].start
+				bestEnd = groups[j].end
+				bestDigits = dCount
+			}
+		}
+	}
+	if bestDigits >= 13 {
+		return bestStart, bestEnd, true
+	}
+	return 0, 0, false
 }
 
 // validCreditCardLuhn validates 13..19 digit card numbers using the Luhn checksum.

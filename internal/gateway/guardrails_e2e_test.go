@@ -23,6 +23,7 @@ import (
 	"github.com/Aksh9203/omnigate/internal/metrics"
 	"github.com/Aksh9203/omnigate/internal/openai"
 	"github.com/Aksh9203/omnigate/internal/provider"
+	"github.com/Aksh9203/omnigate/internal/ratelimit"
 )
 
 func boolP(v bool) *bool { return &v }
@@ -357,6 +358,173 @@ func TestE2EGuardrailsDLPRBACBudgetAdminAuthAndSSEScan(t *testing.T) {
 	} {
 		if !strings.Contains(mText, want) {
 			t.Errorf("GET /metrics missing expected guardrail/budget metric: %s", want)
+		}
+	}
+}
+
+func TestSSEStreamFilterCombinedFinishMetadataMultiChoiceAndTPMRefund(t *testing.T) {
+	mr := miniredis.RunT(t)
+	rdb := redis.NewClient(&redis.Options{Addr: mr.Addr()})
+	t.Cleanup(func() { _ = rdb.Close() })
+
+	// Upstream emits:
+	// - chunk 1: Role="assistant" + short Content="Hi " (buffered inside window)
+	// - chunk 2: Choice[0] has BOTH Content="final@leak.io" AND FinishReason="stop",
+	//            Choice[1] has Content="second@leak.io" AND FinishReason="stop", plus Usage.
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		defer r.Body.Close()
+		w.Header().Set("Content-Type", "text/event-stream")
+		flusher := w.(http.Flusher)
+
+		c1Text := "Hi "
+		c1 := openai.ChatCompletionChunk{
+			ID:      "chatcmpl-s1",
+			Object:  "chat.completion.chunk",
+			Created: time.Now().Unix(),
+			Model:   "gpt-4o",
+			Choices: []openai.ChunkChoice{
+				{Index: 0, Delta: openai.Delta{Role: "assistant", Content: &c1Text}},
+			},
+		}
+		b1, _ := json.Marshal(c1)
+		_, _ = w.Write([]byte("data: " + string(b1) + "\n\n"))
+		flusher.Flush()
+
+		// Chunk 1b: carries only Delta.Extra (reasoning_content) with no Delta.Content -> must be forwarded verbatim.
+		c1b := openai.ChatCompletionChunk{
+			ID:      "chatcmpl-s1",
+			Object:  "chat.completion.chunk",
+			Created: time.Now().Unix(),
+			Model:   "gpt-4o",
+			Choices: []openai.ChunkChoice{
+				{
+					Index: 0,
+					Delta: openai.Delta{
+						Extra: map[string]json.RawMessage{"reasoning_content": json.RawMessage(`"thinking..."`)},
+					},
+				},
+			},
+		}
+		b1b, _ := json.Marshal(c1b)
+		_, _ = w.Write([]byte("data: " + string(b1b) + "\n\n"))
+		flusher.Flush()
+
+		c2Text0 := "final@leak.io"
+		c2Text1 := "second@leak.io"
+		c2 := openai.ChatCompletionChunk{
+			ID:      "chatcmpl-s1",
+			Object:  "chat.completion.chunk",
+			Created: time.Now().Unix(),
+			Model:   "gpt-4o",
+			Choices: []openai.ChunkChoice{
+				{Index: 0, Delta: openai.Delta{Content: &c2Text0}, FinishReason: openai.StringPtr("stop")},
+				{Index: 1, Delta: openai.Delta{Content: &c2Text1}, FinishReason: openai.StringPtr("stop")},
+			},
+			Usage: &openai.Usage{PromptTokens: 5, CompletionTokens: 10, TotalTokens: 15},
+		}
+		b2, _ := json.Marshal(c2)
+		_, _ = w.Write([]byte("data: " + string(b2) + "\n\n"))
+		_, _ = w.Write([]byte("data: [DONE]\n\n"))
+		flusher.Flush()
+	}))
+	defer upstream.Close()
+
+	failOpen := false
+	rlCfg := config.RateLimitConfig{
+		Enabled:                 true,
+		FailOpenOnRedisError:    &failOpen,
+		DefaultMaxTokensReserve: 256,
+		KeyPrefix:               "rl",
+		KeyTTL:                  2 * time.Minute,
+	}
+	guardCfg := config.GuardrailsConfig{
+		Enabled:            true,
+		OutputStreamWindow: 64,
+		PII: config.PIIGuardrailConfig{
+			Enabled:      boolP(true),
+			Action:       "redact",
+			SecretAction: "block",
+			ScanOutput:   boolP(true),
+		},
+		PromptInjection: config.InjectionGuardConfig{Enabled: boolP(false)},
+	}
+	cfg := &config.Config{
+		Transport: config.TransportConfig{
+			MaxIdleConns:          512,
+			MaxIdleConnsPerHost:   128,
+			IdleConnTimeout:       90 * time.Second,
+			ResponseHeaderTimeout: 10 * time.Second,
+			DialTimeout:           2 * time.Second,
+			TLSHandshakeTimeout:   5 * time.Second,
+		},
+		RateLimit:  rlCfg,
+		Guardrails: guardCfg,
+		Providers: map[string]config.ProviderConfig{
+			"openai-mock": {Type: config.ProviderTypeOpenAI, BaseURL: upstream.URL, APIKey: "k", Timeout: 10 * time.Second},
+		},
+		Models: map[string]config.ModelRoute{
+			"smart-fast": {Targets: []config.RouteTarget{{Provider: "openai-mock", Model: "gpt-4o", Priority: 1, TTFTTimeout: 2 * time.Second}}},
+		},
+		Tenants: []config.TenantConfig{
+			{ID: "tenant-s1", APIKey: "s1-key", Tier: "pro", RPMLimit: 100, TPMLimit: 500},
+		},
+	}
+
+	limiter := ratelimit.NewLimiter(rdb, rlCfg, nil)
+	guardEngine, err := guardrails.NewEngine(guardCfg)
+	if err != nil {
+		t.Fatalf("NewEngine failed: %v", err)
+	}
+	gw, err := gateway.New(cfg, gateway.WithRateLimiter(limiter), gateway.WithGuardrails(guardEngine))
+	if err != nil {
+		t.Fatalf("gateway.New failed: %v", err)
+	}
+	gwHTTP := httptest.NewServer(gw.Handler())
+	tr := provider.NewTransport(cfg.Transport)
+	client := provider.NewHTTPClient(tr)
+	t.Cleanup(func() {
+		tr.CloseIdleConnections()
+		gwHTTP.Close()
+		gw.Close()
+	})
+
+	// 1. S1: Verify Role is preserved when content is buffered, combined content+finish is redacted, and choice[1] is redacted.
+	reqBody := `{"model":"smart-fast","stream":true,"n":2,"messages":[{"role":"user","content":"hi"}]}`
+	req, _ := http.NewRequestWithContext(context.Background(), http.MethodPost, gwHTTP.URL+"/v1/chat/completions", strings.NewReader(reqBody))
+	req.Header.Set("Authorization", "Bearer s1-key")
+	resp, err := client.Do(req)
+	if err != nil {
+		t.Fatalf("stream request failed: %v", err)
+	}
+	rawSSE, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	sseText := string(rawSSE)
+
+	if strings.Contains(sseText, "final@leak.io") || strings.Contains(sseText, "second@leak.io") {
+		t.Fatalf("PII leaked in combined finish or choice[1] SSE chunk: %s", sseText)
+	}
+	if !strings.Contains(sseText, `"role":"assistant"`) {
+		t.Fatalf("expected Delta.Role preserved when content was buffered, got: %s", sseText)
+	}
+	if !strings.Contains(sseText, `"reasoning_content":"thinking..."`) {
+		t.Fatalf("expected Delta.Extra (reasoning_content) preserved when scanOutput enabled, got: %s", sseText)
+	}
+	if !strings.Contains(sseText, `[REDACTED_EMAIL_1]`) {
+		t.Fatalf("expected redacted email in SSE output, got: %s", sseText)
+	}
+
+	// 2. S8: Missing model (400) must refund reserved TPM quota instead of leaking it.
+	for i := 0; i < 4; i++ {
+		badReq, _ := http.NewRequestWithContext(context.Background(), http.MethodPost, gwHTTP.URL+"/v1/chat/completions", strings.NewReader(`{"messages":[{"role":"user","content":"hi"}]}`))
+		badReq.Header.Set("Authorization", "Bearer s1-key")
+		badResp, err := client.Do(badReq)
+		if err != nil {
+			t.Fatalf("bad req %d failed: %v", i, err)
+		}
+		_, _ = io.Copy(io.Discard, badResp.Body)
+		badResp.Body.Close()
+		if badResp.StatusCode != http.StatusBadRequest {
+			t.Fatalf("bad req %d expected 400 (TPM refunded, not 429), got %d", i, badResp.StatusCode)
 		}
 	}
 }
