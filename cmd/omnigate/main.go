@@ -91,7 +91,9 @@ func main() {
 		pingErr := rdb.Ping(pingCtx).Err()
 		pingCancel()
 		if pingErr != nil {
-			if cfg.RateLimit.Enabled && !cfg.RateLimit.FailOpen() {
+			failClosedRL := cfg.RateLimit.Enabled && !cfg.RateLimit.FailOpen()
+			failClosedBudget := cfg.Guardrails.Enabled && cfg.Guardrails.Budget.Enabled && !cfg.Guardrails.Budget.FailOpen()
+			if failClosedRL || failClosedBudget {
 				transport.CloseIdleConnections()
 				log.Fatalf("redis unreachable at %q and fail_open_on_redis_error=false: %v", cfg.Redis.Addr, pingErr)
 			}

@@ -2,6 +2,7 @@ package gateway
 
 import (
 	"context"
+	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/json"
 	"errors"
@@ -296,10 +297,12 @@ func (g *Gateway) authenticate(r *http.Request) (config.TenantConfig, bool) {
 }
 
 func constantTimeEqual(a, b string) bool {
-	if len(a) == 0 || len(a) != len(b) {
+	if len(a) == 0 || len(b) == 0 {
 		return false
 	}
-	return subtle.ConstantTimeCompare([]byte(a), []byte(b)) == 1
+	ha := sha256.Sum256([]byte(a))
+	hb := sha256.Sum256([]byte(b))
+	return subtle.ConstantTimeCompare(ha[:], hb[:]) == 1
 }
 
 func extractAPIKey(r *http.Request) string {
@@ -342,15 +345,18 @@ func (g *Gateway) handleChatCompletions(w http.ResponseWriter, r *http.Request) 
 	body := io.LimitReader(r.Body, maxRequestBodyBytes)
 	var req openai.ChatCompletionRequest
 	if err := json.NewDecoder(body).Decode(&req); err != nil {
+		g.reconcileTokens(r.Context(), 0)
 		writeOpenAIError(w, http.StatusBadRequest, "invalid JSON request body: "+err.Error(), "invalid_request_error", "invalid_json")
 		return
 	}
 
 	if strings.TrimSpace(req.Model) == "" {
+		g.reconcileTokens(r.Context(), 0)
 		writeOpenAIError(w, http.StatusBadRequest, "model is required", "invalid_request_error", "missing_model")
 		return
 	}
 	if len(req.Messages) == 0 {
+		g.reconcileTokens(r.Context(), 0)
 		writeOpenAIError(w, http.StatusBadRequest, "messages must not be empty", "invalid_request_error", "missing_messages")
 		return
 	}
@@ -537,6 +543,7 @@ func (g *Gateway) handleStreamingCompletion(
 ) {
 	flusher, ok := w.(http.Flusher)
 	if !ok {
+		g.reconcileTokens(r.Context(), 0)
 		writeOpenAIError(w, http.StatusInternalServerError, "streaming unsupported by server response writer", "server_error", "streaming_unsupported")
 		return
 	}
@@ -552,26 +559,51 @@ func (g *Gateway) handleStreamingCompletion(
 		return
 	}
 
-	var streamFilter *guardrails.StreamFilter
-	if g.guardrails != nil && g.guardrails.ShouldScanOutput() {
-		streamFilter = g.guardrails.NewStreamFilter()
+	scanOutput := g.guardrails != nil && g.guardrails.ShouldScanOutput()
+	var (
+		streamFilters map[int]*guardrails.StreamFilter
+		filterOrder   []int
+	)
+	if scanOutput {
+		streamFilters = make(map[int]*guardrails.StreamFilter, 1)
+	}
+	getStreamFilter := func(choiceIdx int) *guardrails.StreamFilter {
+		sf, exists := streamFilters[choiceIdx]
+		if !exists {
+			sf = g.guardrails.NewStreamFilter()
+			streamFilters[choiceIdx] = sf
+			filterOrder = append(filterOrder, choiceIdx)
+		}
+		return sf
 	}
 
 	upstreamWait := res.UpstreamDuration
+	streamCompleted := false
+	streamBlocked := false
+	streamFailed := false
 	defer func() {
 		var inTok, outTok int
 		if usage := res.Stream.Usage(); usage != nil {
 			inTok = usage.PromptTokens
 			outTok = usage.CompletionTokens
 			g.reconcileTokens(ctx, usage.TotalTokens)
+		} else {
+			g.reconcileTokens(ctx, 0)
 		}
 		_ = res.Stream.Close()
 
-		if streamFilter != nil {
-			g.recordGuardrailFindings(tenant.ID, streamFilter.Result())
+		for _, idx := range filterOrder {
+			g.recordGuardrailFindings(tenant.ID, streamFilters[idx].Result())
 		}
 
 		totalLat := time.Since(reqStart)
+		if streamFailed {
+			g.recordErrorTelemetry(tenant.ID, feature, req.Model, cacheRes.Status, http.StatusBadGateway, totalLat)
+			return
+		}
+		if !streamCompleted && !streamBlocked && ctx.Err() != nil {
+			return
+		}
 		overhead := totalLat - upstreamWait
 		g.recordSuccessTelemetry(
 			tenant, feature, req.Model, res.Provider, res.Model,
@@ -619,7 +651,7 @@ func (g *Gateway) handleStreamingCompletion(
 		return true
 	}
 
-	writeContentFilterStop := func() {
+	writeContentFilterStop := func(choiceIdx int) {
 		model := accModel
 		if model == "" {
 			model = res.Model
@@ -631,7 +663,7 @@ func (g *Gateway) handleStreamingCompletion(
 			Model:   model,
 			Choices: []openai.ChunkChoice{
 				{
-					Index:        0,
+					Index:        choiceIdx,
 					Delta:        openai.Delta{},
 					FinishReason: openai.StringPtr("content_filter"),
 				},
@@ -652,11 +684,17 @@ func (g *Gateway) handleStreamingCompletion(
 		upstreamWait += time.Since(recvStart)
 		if err != nil {
 			if errors.Is(err, io.EOF) {
-				if streamFilter != nil {
-					tail, blocked := streamFilter.Flush(ctx)
+				outTainted := false
+				for _, idx := range filterOrder {
+					sf := streamFilters[idx]
+					tail, blocked := sf.Flush(ctx)
 					if blocked {
-						writeContentFilterStop()
+						streamBlocked = true
+						writeContentFilterStop(idx)
 						return
+					}
+					if sf.Result().CacheTainted {
+						outTainted = true
 					}
 					if tail != "" {
 						t := tail
@@ -666,13 +704,13 @@ func (g *Gateway) handleStreamingCompletion(
 							Created: accCreated,
 							Model:   accModel,
 							Choices: []openai.ChunkChoice{
-								{Index: 0, Delta: openai.Delta{Content: &t}},
+								{Index: idx, Delta: openai.Delta{Content: &t}},
 							},
 						}
 						if !writeSSEChunk(tailChunk) {
 							return
 						}
-						if shouldAccumulate {
+						if shouldAccumulate && idx == 0 {
 							accContent.WriteString(tail)
 						}
 					}
@@ -680,9 +718,9 @@ func (g *Gateway) handleStreamingCompletion(
 
 				_, _ = fmt.Fprint(w, "data: [DONE]\n\n")
 				flusher.Flush()
+				streamCompleted = true
 
-				outTainted := streamFilter != nil && streamFilter.Result().CacheTainted
-				if shouldAccumulate && !outTainted && !accToolCalls && accContent.Len() > 0 {
+				if shouldAccumulate && !outTainted && !accToolCalls && accContent.Len() > 0 && len(filterOrder) <= 1 {
 					if accModel == "" {
 						accModel = res.Model
 					}
@@ -713,6 +751,7 @@ func (g *Gateway) handleStreamingCompletion(
 			if ctx.Err() != nil {
 				return
 			}
+			streamFailed = true
 			errPayload, _ := json.Marshal(openai.NewErrorResponse(err.Error(), "upstream_error", "stream_error"))
 			_, _ = fmt.Fprintf(w, "data: %s\n\ndata: [DONE]\n\n", errPayload)
 			flusher.Flush()
@@ -730,71 +769,87 @@ func (g *Gateway) handleStreamingCompletion(
 		}
 
 		// Sliding-window SSE output guardrail scanning before flushing downstream.
-		if streamFilter != nil && len(chunk.Choices) > 0 {
-			ch := &chunk.Choices[0]
-			if len(ch.Delta.ToolCalls) > 0 {
-				accToolCalls = true
-			}
-			if ch.FinishReason != nil && *ch.FinishReason != "" {
-				// Flush lookahead tail before emitting the finish_reason chunk.
-				tail, blocked := streamFilter.Flush(ctx)
-				if blocked {
-					writeContentFilterStop()
-					return
-				}
-				if tail != "" {
-					t := tail
-					tailChunk := &openai.ChatCompletionChunk{
-						ID:      accID,
-						Object:  "chat.completion.chunk",
-						Created: accCreated,
-						Model:   accModel,
-						Choices: []openai.ChunkChoice{
-							{Index: 0, Delta: openai.Delta{Content: &t}},
-						},
-					}
-					if !writeSSEChunk(tailChunk) {
-						return
-					}
-					if shouldAccumulate {
-						accContent.WriteString(tail)
-					}
-				}
-				accFinish = *ch.FinishReason
-				if accFinish == "tool_calls" || accFinish == "function_call" || accFinish == "content_filter" {
+		if scanOutput && len(chunk.Choices) > 0 {
+			hasPayload := chunk.Usage != nil || len(chunk.Extra) > 0
+			anyBufferedContent := false
+			for i := range chunk.Choices {
+				ch := &chunk.Choices[i]
+				sf := getStreamFilter(ch.Index)
+				if len(ch.Delta.ToolCalls) > 0 {
 					accToolCalls = true
 				}
-				if !writeSSEChunk(chunk) {
-					return
-				}
-				continue
-			}
 
-			if ch.Delta.Content != nil && *ch.Delta.Content != "" {
-				emit, blocked := streamFilter.Push(ctx, *ch.Delta.Content)
-				if blocked {
-					writeContentFilterStop()
-					return
+				// 1. Always process Delta.Content before FinishReason so combined content+finish chunks are scanned.
+				var emitted string
+				hadContent := ch.Delta.Content != nil && *ch.Delta.Content != ""
+				if hadContent {
+					var blocked bool
+					emitted, blocked = sf.Push(ctx, *ch.Delta.Content)
+					if blocked {
+						streamBlocked = true
+						writeContentFilterStop(ch.Index)
+						return
+					}
 				}
-				if emit == "" {
-					// Still inside lookahead window; wait for more tokens or EOF.
+
+				// 2. If FinishReason is present, flush remaining lookahead tail for this choice.
+				if ch.FinishReason != nil && *ch.FinishReason != "" {
+					tail, blocked := sf.Flush(ctx)
+					if blocked {
+						streamBlocked = true
+						writeContentFilterStop(ch.Index)
+						return
+					}
+					combined := emitted + tail
+					if combined != "" {
+						c := combined
+						ch.Delta.Content = &c
+						if shouldAccumulate && ch.Index == 0 {
+							accContent.WriteString(combined)
+						}
+					} else if hadContent {
+						ch.Delta.Content = nil
+					}
+					if ch.Index == 0 {
+						accFinish = *ch.FinishReason
+						if accFinish == "tool_calls" || accFinish == "function_call" || accFinish == "content_filter" {
+							accToolCalls = true
+						}
+					}
+					hasPayload = true
 					continue
 				}
-				e := emit
-				ch.Delta.Content = &e
-				if shouldAccumulate {
-					accContent.WriteString(emit)
+
+				if hadContent {
+					if emitted != "" {
+						e := emitted
+						ch.Delta.Content = &e
+						if shouldAccumulate && ch.Index == 0 {
+							accContent.WriteString(emitted)
+						}
+						hasPayload = true
+					} else {
+						// Clear only Delta.Content while preserving Role/ToolCalls/Extra/Logprobs/Usage on the chunk.
+						anyBufferedContent = true
+						ch.Delta.Content = nil
+					}
 				}
+				if ch.Delta.Role != "" || len(ch.Delta.ToolCalls) > 0 || len(ch.Delta.Extra) > 0 || len(ch.Logprobs) > 0 || len(ch.Extra) > 0 {
+					hasPayload = true
+				}
+			}
+			if anyBufferedContent && !hasPayload {
+				continue
 			}
 		} else if shouldAccumulate {
 			for _, ch := range chunk.Choices {
 				if len(ch.Delta.ToolCalls) > 0 {
 					accToolCalls = true
 				}
-				if ch.Delta.Content != nil {
+				if ch.Delta.Content != nil && ch.Index == 0 {
 					accContent.WriteString(*ch.Delta.Content)
 				}
-				if ch.FinishReason != nil && *ch.FinishReason != "" {
+				if ch.FinishReason != nil && *ch.FinishReason != "" && ch.Index == 0 {
 					accFinish = *ch.FinishReason
 					if accFinish == "tool_calls" || accFinish == "function_call" || accFinish == "content_filter" {
 						accToolCalls = true

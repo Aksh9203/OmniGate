@@ -254,3 +254,42 @@ func TestCircuitBreakerConcurrentSafety(t *testing.T) {
 	}
 	wg.Wait()
 }
+
+func TestCircuitBreakerStaleHalfOpenProbeDoesNotBypassCooldown(t *testing.T) {
+	clk := newFakeClock(time.Unix(1700000000, 0))
+	cb := NewCircuitBreaker("openai-primary", testCBConfig(), clk)
+
+	// Trip CLOSED -> OPEN.
+	for i := 0; i < 5; i++ {
+		cb.RecordFailure(20*time.Millisecond, false)
+	}
+	if cb.State() != StateOpen {
+		t.Fatalf("expected OPEN, got %s", cb.State())
+	}
+
+	// Advance past cooldown and launch 2 concurrent HALF_OPEN probes.
+	clk.Advance(16 * time.Second)
+	a1, p1 := cb.Allow()
+	a2, p2 := cb.Allow()
+	if !a1 || !p1 || !a2 || !p2 || cb.State() != StateHalfOpen {
+		t.Fatalf("expected 2 HALF_OPEN probes, got (%v,%v) (%v,%v) state=%s", a1, p1, a2, p2, cb.State())
+	}
+
+	// Probe 1 fails -> re-opens circuit immediately.
+	cb.RecordFailure(20*time.Millisecond, p1)
+	if cb.State() != StateOpen {
+		t.Fatalf("expected OPEN after probe 1 failed, got %s", cb.State())
+	}
+
+	// Stale probe 2 completes later with fast success -> must NOT bypass OpenCooldown!
+	cb.RecordSuccess(20*time.Millisecond, p2)
+	if cb.State() != StateOpen {
+		t.Fatalf("stale HALF_OPEN probe bypassed OpenCooldown and transitioned to %s", cb.State())
+	}
+
+	// Explicit all-OPEN forced fallback probe still recovers cleanly.
+	cb.RecordForcedProbeSuccess(20 * time.Millisecond)
+	if cb.State() != StateHalfOpen {
+		t.Fatalf("expected HALF_OPEN after explicit forced probe success, got %s", cb.State())
+	}
+}

@@ -217,7 +217,7 @@ func (p *AnthropicProvider) ChatCompletion(ctx context.Context, req *openai.Chat
 	if err != nil {
 		return nil, fmt.Errorf("provider %s request failed: %w", p.name, err)
 	}
-	defer resp.Body.Close()
+	defer drainAndClose(resp.Body)
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		errBody, _ := io.ReadAll(io.LimitReader(resp.Body, maxDrainBytes))

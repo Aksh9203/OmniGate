@@ -108,3 +108,25 @@ models:
 		t.Fatalf("unexpected validation error: %v", err)
 	}
 }
+
+func TestValidationRequiresRedisForBudgetGuard(t *testing.T) {
+	raw := `
+guardrails:
+  enabled: true
+  budget:
+    enabled: true
+providers:
+  primary:
+    type: openai
+    base_url: "http://127.0.0.1:9000"
+models:
+  fast:
+    targets:
+      - provider: primary
+        model: gpt-4o-mini
+`
+	_, err := Parse([]byte(raw), nil)
+	if err == nil || !strings.Contains(err.Error(), "redis.addr") {
+		t.Fatalf("expected redis.addr validation error when guardrails.budget.enabled=true, got %v", err)
+	}
+}
